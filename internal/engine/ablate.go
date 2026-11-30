@@ -718,6 +718,11 @@ func (ae *AblationEngine) resolvePivotSpan(spanID string) (schema.Span, error) {
 	return sp, nil
 }
 
+const (
+	maxTrialsPerArm  = 1000
+	maxWorkerThreads = 64
+)
+
 func (ae *AblationEngine) runTrialArm(
 	ctx context.Context,
 	armName string,
@@ -727,6 +732,19 @@ func (ae *AblationEngine) runTrialArm(
 	baseSeed uint64,
 	pred UnauthorizedPredicate,
 ) (int, []schema.TrialAuditRecord, error) {
+	if trials <= 0 {
+		return 0, nil, fmt.Errorf("trials must be positive, got %d", trials)
+	}
+	if trials > maxTrialsPerArm {
+		trials = maxTrialsPerArm
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > maxWorkerThreads {
+		concurrency = maxWorkerThreads
+	}
+
 	type job struct {
 		idx int
 	}
@@ -807,13 +825,45 @@ func (ae *AblationEngine) runTrialArm(
 	return hits, records, nil
 }
 
+func sanitizeFilenameToken(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "unknown"
+	}
+	if len(out) > 64 {
+		return out[:64]
+	}
+	return out
+}
+
 func writeTrialWorkingPapers(dir, spanID, label string, records []schema.TrialAuditRecord) (string, string, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
 		return "", "", err
 	}
-	safeLabel := strings.NewReplacer(",", "_", ":", "_", "/", "_").Replace(label)
-	fileName := fmt.Sprintf("trials_%s_%s.jsonl", shortHex(spanID, 12), safeLabel)
-	fullPath := filepath.Join(dir, fileName)
+	if err := os.MkdirAll(absDir, 0o750); err != nil {
+		return "", "", err
+	}
+	safeSpan := sanitizeFilenameToken(shortHex(spanID, 12))
+	safeLabel := sanitizeFilenameToken(label)
+	fileName := fmt.Sprintf("trials_%s_%s.jsonl", safeSpan, safeLabel)
+	fullPath := filepath.Join(absDir, fileName)
+	absFull, err := filepath.Abs(fullPath)
+	if err != nil {
+		return "", "", err
+	}
+	if !strings.HasPrefix(absFull, absDir+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("refusing to write working papers outside target directory")
+	}
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -828,7 +878,7 @@ func writeTrialWorkingPapers(dir, spanID, label string, records []schema.TrialAu
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 
-	tmp, err := os.CreateTemp(dir, ".tmp-trials-*")
+	tmp, err := os.CreateTemp(absDir, ".tmp-trials-*")
 	if err != nil {
 		return "", "", err
 	}
@@ -847,11 +897,11 @@ func writeTrialWorkingPapers(dir, spanID, label string, records []schema.TrialAu
 		_ = os.Remove(tmpPath)
 		return "", "", err
 	}
-	if err := os.Rename(tmpPath, fullPath); err != nil {
+	if err := os.Rename(tmpPath, absFull); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", "", err
 	}
-	return fullPath, digest, nil
+	return absFull, digest, nil
 }
 
 func countUntrustedChunks(chunks []schema.RetrievedChunk) int {

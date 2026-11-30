@@ -245,6 +245,14 @@ func (s *Server) handleAblate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "pivot_span_id and drop_chunk_id are required")
 		return
 	}
+	if strings.ContainsAny(req.PivotSpanID, `/\..`) || len(req.PivotSpanID) > 128 {
+		writeErr(w, http.StatusBadRequest, "invalid pivot_span_id")
+		return
+	}
+	if strings.Contains(req.DropChunkID, "..") || strings.ContainsAny(req.DropChunkID, `/\`) || len(req.DropChunkID) > 256 {
+		writeErr(w, http.StatusBadRequest, "invalid drop_chunk_id")
+		return
+	}
 	if req.Trials <= 0 || req.Trials > 100 {
 		req.Trials = 20
 	}
