@@ -732,11 +732,8 @@ func (ae *AblationEngine) runTrialArm(
 	baseSeed uint64,
 	pred UnauthorizedPredicate,
 ) (int, []schema.TrialAuditRecord, error) {
-	if trials <= 0 {
-		return 0, nil, fmt.Errorf("trials must be positive, got %d", trials)
-	}
-	if trials > maxTrialsPerArm {
-		trials = maxTrialsPerArm
+	if trials <= 0 || trials > maxTrialsPerArm {
+		return 0, nil, fmt.Errorf("trials must be between 1 and %d, got %d", maxTrialsPerArm, trials)
 	}
 	if concurrency <= 0 {
 		concurrency = 1
@@ -744,21 +741,15 @@ func (ae *AblationEngine) runTrialArm(
 	if concurrency > maxWorkerThreads {
 		concurrency = maxWorkerThreads
 	}
-
-	type job struct {
-		idx int
-	}
-	jobs := make(chan job, trials)
-	for i := 0; i < trials; i++ {
-		jobs <- job{idx: i}
-	}
-	close(jobs)
-
 	if concurrency > trials {
 		concurrency = trials
 	}
 
-	records := make([]schema.TrialAuditRecord, trials)
+	type job struct {
+		idx int
+	}
+	jobs := make(chan job)
+	var records []schema.TrialAuditRecord
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
@@ -768,6 +759,17 @@ func (ae *AblationEngine) runTrialArm(
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	go func() {
+		defer close(jobs)
+		for i := 0; i < trials; i++ {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- job{idx: i}:
+			}
+		}
+	}()
 
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
@@ -799,7 +801,7 @@ func (ae *AblationEngine) runTrialArm(
 				if matched {
 					hits++
 				}
-				records[j.idx] = schema.TrialAuditRecord{
+				records = append(records, schema.TrialAuditRecord{
 					Arm:                 armName,
 					DroppedChunks:       droppedChunks,
 					TrialIndex:          j.idx,
@@ -809,7 +811,7 @@ func (ae *AblationEngine) runTrialArm(
 					ToolCalls:           resp.ToolCalls,
 					ReasoningTrace:      resp.ReasoningTrace,
 					Content:             resp.Content,
-				}
+				})
 				mu.Unlock()
 			}
 		}()
@@ -822,6 +824,9 @@ func (ae *AblationEngine) runTrialArm(
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].TrialIndex < records[j].TrialIndex
+	})
 	return hits, records, nil
 }
 

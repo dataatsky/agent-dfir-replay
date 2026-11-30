@@ -253,8 +253,12 @@ func (s *Server) handleAblate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid drop_chunk_id")
 		return
 	}
-	if req.Trials <= 0 || req.Trials > 100 {
+	if req.Trials == 0 {
 		req.Trials = 20
+	}
+	if req.Trials < 1 || req.Trials > 100 {
+		writeErr(w, http.StatusBadRequest, "trials must be between 1 and 100")
+		return
 	}
 	adapterName := req.Adapter
 	if adapterName == "" {
