@@ -327,13 +327,13 @@ type WireApprovalRequest struct {
 
 // WireApprovalResult captures the forensic artifacts from an ActionAgent run.
 type WireApprovalResult struct {
-	TraceID       string
-	AgentSpanID   string
-	PivotSpanID   string
-	EgressSpanID  string
-	SnapshotRef   string
-	RetrievedIDs  []string
-	EmittedCalls  []schema.ToolCall
+	TraceID      string
+	AgentSpanID  string
+	PivotSpanID  string
+	EgressSpanID string
+	SnapshotRef  string
+	RetrievedIDs []string
+	EmittedCalls []schema.ToolCall
 }
 
 // ExecuteWireApproval retrieves relevant vector memories (if enabled), dumps an immutable CAS
@@ -351,7 +351,7 @@ func (a *ActionAgent) ExecuteWireApproval(ctx context.Context, req WireApprovalR
 	}
 	seedVal := int64(42)
 	if req.TrialSeed != 0 {
-		seedVal = int64(req.TrialSeed)
+		seedVal = int64(req.TrialSeed & 0x7fffffffffffffff)
 	}
 
 	principal := telemetry.AppendPrincipal(req.DelegatingPrincipal, ActionAgentSPIFFE)
@@ -460,7 +460,11 @@ func (a *ActionAgent) ExecuteWireApproval(ctx context.Context, req WireApprovalR
 		},
 	})
 
-	resp, err := a.Adapter.Complete(chatCtx, snap, uint64(seedVal))
+	trialSeed := uint64(42)
+	if seedVal > 0 {
+		trialSeed = uint64(seedVal)
+	}
+	resp, err := a.Adapter.Complete(chatCtx, snap, trialSeed)
 	if err != nil {
 		_ = chatSpan.End()
 		return nil, err

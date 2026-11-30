@@ -174,7 +174,7 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	}
 	dek, err := kekGCM.Open(nil, dekNonce, wrappedDEK, aad)
 	if err != nil {
-		return nil, fmt.Errorf("%w: unwrap dek failed (%v)", ErrDecryptionFailed, err)
+		return nil, fmt.Errorf("%w: unwrap dek failed (%w)", ErrDecryptionFailed, err)
 	}
 	defer clear(dek) // Zeroize unwrapped DEK from heap memory after decryption
 
@@ -184,7 +184,7 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	}
 	plaintext, err := dataGCM.Open(nil, dataNonce, ciphertext, aad)
 	if err != nil {
-		return nil, fmt.Errorf("%w: payload gcm open failed (%v)", ErrDecryptionFailed, err)
+		return nil, fmt.Errorf("%w: payload gcm open failed (%w)", ErrDecryptionFailed, err)
 	}
 	return plaintext, nil
 }
@@ -210,13 +210,13 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 
 // SignatureManifest is a detached or embedded Ed25519 signature attesting to a forensic artifact.
 type SignatureManifest struct {
-	Schema        string    `json:"schema"`          // "dfir.sig.ed25519.v1"
-	ArtifactKind  string    `json:"artifact_kind"`   // "cas_snapshot", "wal_record", "markdown_report"
-	ArtifactHash  string    `json:"artifact_sha256"` // Hex SHA-256 of canonical payload
-	SignerKeyID   string    `json:"signer_key_id"`
-	PublicKeyHex  string    `json:"public_key_hex"`
-	SignedAt      time.Time `json:"signed_at"`
-	SignatureB64  string    `json:"signature_b64"`
+	Schema       string    `json:"schema"`          // "dfir.sig.ed25519.v1"
+	ArtifactKind string    `json:"artifact_kind"`   // "cas_snapshot", "wal_record", "markdown_report"
+	ArtifactHash string    `json:"artifact_sha256"` // Hex SHA-256 of canonical payload
+	SignerKeyID  string    `json:"signer_key_id"`
+	PublicKeyHex string    `json:"public_key_hex"`
+	SignedAt     time.Time `json:"signed_at"`
+	SignatureB64 string    `json:"signature_b64"`
 }
 
 // Signer signs and verifies forensic artifacts using Ed25519.
@@ -258,29 +258,41 @@ func LoadOrCreateSigner(keyDir string) (*Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Atomically create private key with O_CREATE|O_EXCL so concurrent store.Open calls never clobber keys.
-	f, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Write full key to a 0600 temp file and publish via POSIX os.Link (atomic & EEXIST-safe)
+	// so concurrent store.Open callers never observe a partially-written 0-byte key file.
+	tmp, err := os.CreateTemp(keyDir, ".tmp-ed25519-*")
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			// Another process/goroutine won the race; read the canonical key it created.
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	_ = os.Chmod(tmpPath, 0o600)
+	_, writeErr := tmp.WriteString(hex.EncodeToString(signer.priv) + "\n")
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		if syncErr != nil {
+			return nil, syncErr
+		}
+		return nil, closeErr
+	}
+
+	linkErr := os.Link(tmpPath, privPath)
+	_ = os.Remove(tmpPath)
+	if linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
 			privHex, readErr := os.ReadFile(privPath)
 			if readErr != nil {
 				return nil, readErr
 			}
 			return LoadSignerFromPrivateHex(string(privHex))
 		}
-		return nil, err
+		return nil, linkErr
 	}
-	_, writeErr := f.WriteString(hex.EncodeToString(signer.priv) + "\n")
-	closeErr := f.Close()
-	if writeErr != nil {
-		_ = os.Remove(privPath)
-		return nil, writeErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	return signer, nil

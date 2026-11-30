@@ -11,9 +11,9 @@ import (
 
 // StoreOptions configures cryptographic chain-of-custody and storage backends for ForensicStore.
 type StoreOptions struct {
-	EncryptionKey string    // 64-char hex or base64 32-byte AES-256-GCM master key (falls back to DFIR_ENCRYPTION_KEY)
-	PublicKeyHex  string    // Optional out-of-band pinned Ed25519 public key hex for verification-only mode
-	DisableSign   bool      // Disable automatic Ed25519 collector keypair signing
+	EncryptionKey string // 64-char hex or base64 32-byte AES-256-GCM master key (falls back to DFIR_ENCRYPTION_KEY)
+	PublicKeyHex  string // Optional out-of-band pinned Ed25519 public key hex for verification-only mode
+	DisableSign   bool   // Disable automatic Ed25519 collector keypair signing
 	Signer        *crypto.Signer
 	S3            *S3Config // Optional S3-compatible backend for CAS (falls back to DFIR_S3_ENDPOINT + DFIR_S3_BUCKET)
 }
@@ -37,7 +37,7 @@ func Open(rootDir string) (*ForensicStore, error) {
 
 // OpenWithOptions opens or initializes a ForensicStore at rootDir with explicit StoreOptions.
 func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) {
-	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+	if err := os.MkdirAll(rootDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create forensic store root %s: %w", rootDir, err)
 	}
 

@@ -37,7 +37,7 @@ services:
       AWS_ACCESS_KEY_ID: dfiradmin
       AWS_SECRET_ACCESS_KEY: dfirpassword123
       # Generate a real 64-hex key with `dfir-replay keygen` in production
-      DFIR_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      DFIR_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef # gitleaks:allow
     volumes:
       - dfir_evidence:/work/.forensic
     command: ["scenario", "--store", "/work/.forensic", "--mode", "poisoning"]

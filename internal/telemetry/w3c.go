@@ -213,7 +213,7 @@ func normalizeHexLen(id string, targetLen int) string {
 func isValidHexNonZero(s string) bool {
 	allZero := true
 	for _, r := range s {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 			return false
 		}
 		if r != '0' {

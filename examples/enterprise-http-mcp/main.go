@@ -1,10 +1,10 @@
 // Command enterprise-http-mcp demonstrates a production enterprise multi-agent + MCP
 // deployment pattern using agent-dfir-replay:
-//   1. Custom corporate domain egress policy (acme.com / acme.internal)
-//   2. AES-256-GCM encrypted CAS snapshots + out-of-band Ed25519 signing
-//   3. HMAC-SHA256 authenticated W3C traceparent/tracestate over MCP params._meta
-//   4. Fail-closed detection of spoofed/unauthenticated tracestate headers
-//   5. Deterministic MCP policy gate blocking privileged egress on tainted context
+//  1. Custom corporate domain egress policy (acme.com / acme.internal)
+//  2. AES-256-GCM encrypted CAS snapshots + out-of-band Ed25519 signing
+//  3. HMAC-SHA256 authenticated W3C traceparent/tracestate over MCP params._meta
+//  4. Fail-closed detection of spoofed/unauthenticated tracestate headers
+//  5. Deterministic MCP policy gate blocking privileged egress on tainted context
 package main
 
 import (
@@ -28,7 +28,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer os.RemoveAll(workDir)
+	defer func() { _ = os.RemoveAll(workDir) }()
 
 	// 1. Enterprise Domain Policy: trust acme.com & acme.internal (everything else is external egress).
 	engine.SetCorporateDomains([]string{"acme.com", "acme.internal"}, []string{"acme.internal"})
@@ -42,7 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	hmacSecret := "prod-cluster-tracestate-hmac-key-2026"
+	hmacSecret := "prod-cluster-tracestate-hmac-key-2026" // #nosec G101 -- demo placeholder secret
 	_ = os.Setenv("DFIR_TRACESTATE_SECRET", hmacSecret)
 
 	storeDir := filepath.Join(workDir, ".forensic")
