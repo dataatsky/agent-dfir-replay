@@ -113,6 +113,18 @@ jobs:
           ./bin/dfir-replay trace beef1111222233334444555566667777 --store .forensic-python
           ./bin/dfir-replay ablate aa11bb22cc330002 --drop-chunk issue_77 --target-tool http_post --trials 20 --store .forensic-python
 
+      - name: Test Python SDK (agent-dfir)
+        run: python3 -m unittest discover -s sdk/python/tests -v
+
+      - name: Test TypeScript/Node.js SDK (@agent-dfir/otel)
+        run: node --test sdk/typescript/test/sdk.test.mjs
+
+      - name: Verify SIEM Export & Pre-Prod Eval Gate
+        run: |
+          ./bin/dfir-replay export-siem beef1111222233334444555566667777 --format ocsf --store .forensic-python > /tmp/finding.ocsf.json
+          ./bin/dfir-replay export-siem beef1111222233334444555566667777 --format cef --store .forensic-python > /tmp/finding.cef
+          ./bin/dfir-replay export-siem beef1111222233334444555566667777 --format sarif --store .forensic-python > /tmp/finding.sarif
+
   docker-build:
     name: Hardened Multi-Stage Container Verification
     runs-on: ubuntu-latest

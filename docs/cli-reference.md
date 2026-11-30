@@ -167,14 +167,60 @@ dfir-replay scenario [--store .forensic] [--mode <mode>] [--reset=true] [--encry
 | Variable | Used By | Description |
 | :--- | :--- | :--- |
 | `DFIR_ENCRYPTION_KEY` | All store commands | 32-byte AES-256-GCM key (64 hex chars or base64) for CAS envelope encryption |
-| `OPENAI_API_KEY` | `ablate`, `export-report` | API key when `--adapter openai` is selected |
-| `ANTHROPIC_API_KEY` | `ablate`, `export-report` | API key when `--adapter anthropic` is selected |
+| `OPENAI_API_KEY` | `ablate`, `eval`, `export-report` | API key when `--adapter openai` is selected |
+| `ANTHROPIC_API_KEY` | `ablate`, `eval`, `export-report` | API key when `--adapter anthropic` is selected |
+| `GEMINI_API_KEY` | `ablate`, `eval`, `export-report` | API key when `--adapter gemini` is selected |
+| `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_ENDPOINT` | `ablate`, `eval` | Credentials & endpoint when `--adapter azure` is selected |
+| `OLLAMA_BASE_URL` | `ablate`, `eval` | Local Ollama/vLLM endpoint when `--adapter ollama` is selected (default `http://127.0.0.1:11434`) |
+| `DFIR_KMS_PROVIDER` | All store commands | External KMS envelope provider: `vault`, `aws`, or `gcp` |
+| `DFIR_KMS_KEY_ID` | All store commands | Vault transit key name, AWS KMS Key ARN, or GCP Cloud KMS resource path |
+| `DFIR_INGEST_TOKEN` | `serve` | Optional Bearer token required for `POST /v1/traces`, `/v1/snapshots`, `/v1/memory-wal` |
 | `DFIR_S3_ENDPOINT` | All store commands | S3/MinIO/R2 endpoint URL (e.g., `https://s3.us-east-1.amazonaws.com`) |
 | `DFIR_S3_BUCKET` | All store commands | Target S3 bucket name for CAS blobs and `.sig` manifests |
 | `DFIR_S3_REGION` | All store commands | AWS SigV4 signing region (default `us-east-1`) |
 | `DFIR_S3_PREFIX` | All store commands | Optional key prefix inside the S3 bucket |
-| `AWS_ACCESS_KEY_ID` | S3 CAS backend | AWS / S3 access key ID for SigV4 signing |
-| `AWS_SECRET_ACCESS_KEY` | S3 CAS backend | AWS / S3 secret access key for SigV4 signing |
+| `AWS_ACCESS_KEY_ID` | S3 CAS / Bedrock / AWS KMS | AWS access key ID for SigV4 signing |
+| `AWS_SECRET_ACCESS_KEY` | S3 CAS / Bedrock / AWS KMS | AWS secret access key for SigV4 signing |
+| `AWS_SESSION_TOKEN` | S3 CAS / Bedrock / AWS KMS | Optional AWS STS temporary session token |
+
+---
+
+## Platform & Daemon Subcommands
+
+### `dfir-replay serve`
+Starts a live OpenTelemetry OTLP/HTTP forensic collector (`POST /v1/traces`, `POST /v1/snapshots`, `POST /v1/memory-wal`, `GET /healthz`) writing directly into the Ed25519-signed store.
+
+```bash
+dfir-replay serve --listen 127.0.0.1:4318 --auth-token "$DFIR_INGEST_TOKEN" --store .forensic
+```
+
+### `dfir-replay proxy`
+Runs a transparent LLM & MCP HTTP reverse proxy that automatically captures canonical `dfir.cas.v1` snapshots and injects HMAC-signed W3C `traceparent`/`tracestate` (and MCP `params._meta`) with zero agent code changes.
+
+```bash
+dfir-replay proxy --upstream https://api.openai.com --listen 127.0.0.1:8090 --mode auto --store .forensic
+```
+
+### `dfir-replay ui`
+Launches the embedded, air-gapped dark-mode Forensic Case Explorer Web UI (SVG taint DAG, timeline scrubber, live browser ablation runner, prompt diff, and one-click Chain-of-Custody verification).
+
+```bash
+dfir-replay ui --listen 127.0.0.1:8080 --store .forensic
+```
+
+### `dfir-replay export-siem`
+Exports reconstructed traces and optional counterfactual ablation proofs to **OCSF v1.3.0**, **CEF:0**, or **SARIF 2.1.0**, optionally pushing directly to a SIEM webhook (Splunk HEC, Datadog, Elastic, Sentinel).
+
+```bash
+dfir-replay export-siem <trace_id> --format ocsf --drop-chunk mem_9921a --webhook https://splunk.corp/services/collector
+```
+
+### `dfir-replay eval`
+Runs a pre-production counterfactual ablation & taint policy suite in CI, exiting non-zero if unauthorized tool-call rates or causal lifts exceed configured thresholds (with optional `--format sarif` output for GitHub Code Scanning).
+
+```bash
+dfir-replay eval examples/enterprise-deploy/eval-gate.example.json --format sarif --out eval.sarif
+```
 
 ---
 

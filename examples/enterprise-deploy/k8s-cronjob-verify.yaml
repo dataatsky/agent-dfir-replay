@@ -15,10 +15,31 @@ spec:
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
-            readOnlyRootFilesystem: true
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: dfir-verify
-              image: ghcr.io/acme/agent-dfir-replay:latest
+              image: ghcr.io/dataatsky/agent-dfir-replay:v0.2.0
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 10001
+                runAsGroup: 10001
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
               args:
                 - "--config"
                 - "/etc/dfir/config.json"

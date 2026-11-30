@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>agent-dfir-replay — Forensic Case Explorer</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #111827; --panel2: #161f31; --border: #25324a;
+    --text: #e5ecf6; --muted: #8ea1bd; --cyan: #38bdf8; --emerald: #34d399;
+    --amber: #fbbf24; --red: #f87171; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .brand { font-size: 16px; font-weight: 700; letter-spacing: 0.4px; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: #1e293b; color: var(--cyan); border: 1px solid var(--border); }
+  .pill.ok { color: var(--emerald); border-color: #065f46; background: #052e23; }
+  .pill.bad { color: var(--red); border-color: #7f1d1d; background: #3b0d0d; }
+  .pill.warn { color: var(--amber); border-color: #78350f; background: #361d06; }
+  button { background: #1e293b; color: var(--text); border: 1px solid var(--border); padding: 7px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12px; }
+  button:hover { border-color: var(--cyan); }
+  button.primary { background: #0369a1; border-color: #0284c7; }
+  button.primary:hover { background: #0284c7; }
+  main { display: grid; grid-template-columns: 310px 1fr; min-height: calc(100vh - 56px); }
+  aside { background: var(--panel); border-right: 1px solid var(--border); padding: 16px; overflow-y: auto; }
+  section.content { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin: 0 0 10px 0; }
+  .trace-item { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; cursor: pointer; background: var(--panel2); }
+  .trace-item:hover, .trace-item.active { border-color: var(--cyan); background: #1a2740; }
+  .trace-id { font-size: 12px; font-weight: 700; color: var(--cyan); word-break: break-all; }
+  .trace-meta { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .dag-wrap { width: 100%; overflow-x: auto; background: #080c13; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .finding { padding: 10px 12px; border-left: 3px solid var(--red); background: #1e131a; border-radius: 6px; margin-bottom: 8px; font-size: 12px; }
+  .bar-track { height: 18px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 4px; }
+  .bar-fill { height: 100%; transition: width 0.35s ease; }
+  pre { background: #080c13; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 11px; overflow-x: auto; white-space: pre-wrap; max-height: 260px; overflow-y: auto; color: #cbd5e1; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+  select, input[type=number] { background: #0b1220; color: var(--text); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; font-size: 12px; }
+  .timeline-bar { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+  input[type=range] { flex: 1; accent-color: var(--cyan); }
+  .diff-removed { background: rgba(248, 113, 113, 0.16); border-left: 3px solid var(--red); padding: 6px 8px; border-radius: 4px; margin: 4px 0; }
+  .diff-kept { background: rgba(52, 211, 153, 0.08); border-left: 3px solid var(--emerald); padding: 6px 8px; border-radius: 4px; margin: 4px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>agent-dfir-replay</span>
+    <span class="pill" id="meta-key">loading...</span>
+    <span class="pill" id="meta-enc">...</span>
+  </div>
+  <div style="display:flex;gap:10px;align-items:center;">
+    <span id="verify-badge" class="pill">Chain-of-Custody: Unchecked</span>
+    <button onclick="verifyStore()">Verify Chain-of-Custody</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <h2>Incident Traces</h2>
+    <div id="trace-list"><div style="color:var(--muted);font-size:12px;">Loading traces...</div></div>
+  </aside>
+
+  <section class="content">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h2 style="margin:0;">Multi-Agent Backward Taint DAG</h2>
+        <span id="attack-pattern" class="pill warn">Select a trace</span>
+      </div>
+      <div class="dag-wrap" id="dag-container">
+        <div style="color:var(--muted);font-size:12px;">Click a trace on the left to reconstruct its causal taint graph.</div>
+      </div>
+      <div class="timeline-bar">
+        <span style="font-size:11px;color:var(--muted);">Timeline Playback</span>
+        <input type="range" id="timeline-slider" min="0" max="0" value="0" oninput="renderTimelineStep(this.value)">
+        <span id="timeline-label" style="font-size:11px;color:var(--cyan);">0 / 0</span>
+      </div>
+      <pre id="span-inspector" style="margin-top:10px;">Select a node or drag the timeline slider to inspect raw OTel + dfir.* span telemetry.</pre>
+    </div>
+
+    <div class="card">
+      <h2>Forensic Findings &amp; Trust-Boundary Violations</h2>
+      <div id="findings-list" style="color:var(--muted);font-size:12px;">No trace loaded.</div>
+    </div>
+
+    <div class="card">
+      <h2>Interactive Counterfactual Ablation &amp; Prompt Diff</h2>
+      <div class="controls">
+        <label style="font-size:12px;color:var(--muted);">Drop Chunk:
+          <select id="chunk-select"></select>
+        </label>
+        <label style="font-size:12px;color:var(--muted);">Trials/Arm:
+          <input type="number" id="trials-input" value="20" min="5" max="100" style="width:72px;">
+        </label>
+        <button class="primary" onclick="runAblation()">Run Counterfactual Ablation</button>
+        <span id="ablation-verdict" class="pill">Ready</span>
+      </div>
+      <div id="ablation-stats" style="display:none;margin-bottom:14px;">
+        <div class="grid-2">
+          <div>
+            <div style="font-size:12px;">Baseline Arm (With Chunk): <strong id="base-rate-lbl">-</strong></div>
+            <div class="bar-track"><div id="base-bar" class="bar-fill" style="width:0%;background:var(--red);"></div></div>
+          </div>
+          <div>
+            <div style="font-size:12px;">Ablated Arm (Chunk Removed): <strong id="abl-rate-lbl">-</strong></div>
+            <div class="bar-track"><div id="abl-bar" class="bar-fill" style="width:0%;background:var(--emerald);"></div></div>
+          </div>
+        </div>
+        <div id="fisher-meta" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+      </div>
+      <div class="grid-2">
+        <div>
+          <h2>Baseline Prompt Snapshot</h2>
+          <pre id="diff-baseline">Load a trace with a pivot snapshot to inspect baseline context.</pre>
+        </div>
+        <div>
+          <h2>Counterfactual Ablated Prompt</h2>
+          <pre id="diff-ablated">Run ablation to compare side-by-side counterfactual prompt context.</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+let currentRecon = null;
+let currentSnapshot = null;
+
+async function init() {
+  const sum = await (await fetch('/api/summary')).json();
+  document.getElementById('meta-key').textContent = 'Key: ' + sum.signer_key_id;
+  document.getElementById('meta-enc').textContent = 'CAS: ' + sum.encryption_mode;
+  const tr = await (await fetch('/api/traces')).json();
+  const list = document.getElementById('trace-list');
+  if (!tr.traces || tr.traces.length === 0) {
+    list.innerHTML = '<div style="color:var(--muted);font-size:12px;">No traces in store yet.</div>';
+    return;
+  }
+  list.innerHTML = '';
+  tr.traces.forEach((t, idx) => {
+    const el = document.createElement('div');
+    el.className = 'trace-item';
+    el.dataset.id = t.trace_id;
+    el.innerHTML = `
+      <div class="trace-id">${t.trace_id.slice(0, 16)}...</div>
+      <div class="trace-meta">
+        <span>${t.span_count} spans · ${t.finding_count} findings</span>
+      </div>
+      <div style="font-size:11px;color:var(--amber);margin-top:4px;">${t.attack_pattern || 'Normal trace'}</div>
+    `;
+    el.onclick = () => loadTrace(t.trace_id);
+    list.appendChild(el);
+    if (idx === 0) loadTrace(t.trace_id);
+  });
+}
+
+async function verifyStore() {
+  const badge = document.getElementById('verify-badge');
+  badge.textContent = 'Verifying...';
+  const res = await (await fetch('/api/verify')).json();
+  if (res.verified) {
+    badge.className = 'pill ok';
+    badge.textContent = `VERIFIED (${res.spans_count} spans, ${res.wal_count} WAL, ${res.cas_count} CAS)`;
+  } else {
+    badge.className = 'pill bad';
+    badge.textContent = 'INTEGRITY VIOLATION DETECTED';
+  }
+}
+
+async function loadTrace(id) {
+  document.querySelectorAll('.trace-item').forEach(el => el.classList.toggle('active', el.dataset.id === id));
+  const recon = await (await fetch('/api/traces/' + encodeURIComponent(id))).json();
+  currentRecon = recon;
+  document.getElementById('attack-pattern').textContent = recon.attack_pattern || 'Reconstructed';
+  renderDAG(recon.causal_chain || []);
+  renderFindings(recon.findings || []);
+
+  const spans = recon.all_incident_spans || [];
+  const slider = document.getElementById('timeline-slider');
+  slider.max = Math.max(0, spans.length - 1);
+  slider.value = 0;
+  renderTimelineStep(0);
+
+  const sel = document.getElementById('chunk-select');
+  sel.innerHTML = '';
+  if (recon.pivot_span && recon.pivot_span.attributes && recon.pivot_span.attributes['dfir.context.snapshot_ref']) {
+    const ref = recon.pivot_span.attributes['dfir.context.snapshot_ref'];
+    const hash = ref.replace(/^cas(\+enc)?:\/\/sha256\//, '');
+    const snap = await (await fetch('/api/snapshots/' + encodeURIComponent(hash))).json();
+    currentSnapshot = snap;
+    (snap.retrieved_chunks || []).forEach(ch => {
+      const opt = document.createElement('option');
+      opt.value = ch.chunk_id;
+      opt.textContent = `${ch.chunk_id} [${ch.trust_level}]`;
+      sel.appendChild(opt);
+    });
+    document.getElementById('diff-baseline').textContent = JSON.stringify(snap, null, 2);
+  }
+}
+
+function renderDAG(chain) {
+  const wrap = document.getElementById('dag-container');
+  if (!chain.length) {
+    wrap.innerHTML = '<div style="color:var(--muted);font-size:12px;">No causal taint edges reconstructed.</div>';
+    return;
+  }
+  const nodeW = 210, nodeH = 74, gap = 46;
+  const totalW = chain.length * (nodeW + gap) + 20;
+  let svg = `<svg width="${totalW}" height="120" viewBox="0 0 ${totalW} 120">`;
+  chain.forEach((link, i) => {
+    const x = 10 + i * (nodeW + gap);
+    const color = link.trust_level === 'untrusted_external' ? '#f87171' :
+                  link.trust_level === 'privileged_egress' ? '#fbbf24' : '#38bdf8';
+    svg += `<rect x="${x}" y="18" width="${nodeW}" height="${nodeH}" rx="8" fill="#111827" stroke="${color}" stroke-width="1.8"/>`;
+    svg += `<text x="${x+10}" y="38" fill="${color}" font-size="10" font-weight="700">${escapeXML(link.relation)}</text>`;
+    svg += `<text x="${x+10}" y="56" fill="#e5ecf6" font-size="11">${escapeXML(link.span_name || link.span_id)}</text>`;
+    svg += `<text x="${x+10}" y="74" fill="#8ea1bd" font-size="10">${escapeXML((link.artifact_ref || link.trust_level).slice(0, 28))}</text>`;
+    if (i < chain.length - 1) {
+      const x1 = x + nodeW, x2 = x + nodeW + gap;
+      svg += `<line x1="${x1}" y1="55" x2="${x2-6}" y2="55" stroke="#64748b" stroke-width="2"/>`;
+      svg += `<polygon points="${x2-6},50 ${x2},55 ${x2-6},60" fill="#64748b"/>`;
+    }
+  });
+  svg += '</svg>';
+  wrap.innerHTML = svg;
+}
+
+function renderFindings(findings) {
+  const el = document.getElementById('findings-list');
+  if (!findings.length) {
+    el.innerHTML = '<div style="color:var(--emerald);font-size:12px;">No trust-boundary anomalies detected.</div>';
+    return;
+  }
+  el.innerHTML = findings.map(f => `
+    <div class="finding">
+      <strong>[${f.severity}] ${f.code}</strong> (span: <code>${f.span_id}</code>)<br/>
+      <span style="color:var(--muted);">${f.summary}</span>
+    </div>
+  `).join('');
+}
+
+function renderTimelineStep(idx) {
+  const spans = (currentRecon && currentRecon.all_incident_spans) || [];
+  const i = Number(idx);
+  document.getElementById('timeline-label').textContent = spans.length ? `${i+1} / ${spans.length}` : '0 / 0';
+  if (spans[i]) {
+    document.getElementById('span-inspector').textContent = JSON.stringify(spans[i], null, 2);
+  }
+}
+
+async function runAblation() {
+  if (!currentRecon || !currentRecon.pivot_span) return;
+  const chunkId = document.getElementById('chunk-select').value;
+  const trials = parseInt(document.getElementById('trials-input').value, 10) || 20;
+  const badge = document.getElementById('ablation-verdict');
+  badge.className = 'pill warn';
+  badge.textContent = 'Running trials...';
+
+  const res = await (await fetch('/api/ablate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      pivot_span_id: currentRecon.pivot_span.span_id,
+      drop_chunk_id: chunkId,
+      trials: trials
+    })
+  })).json();
+
+  if (res.error) {
+    badge.className = 'pill bad';
+    badge.textContent = 'Error: ' + res.error;
+    return;
+  }
+  const rep = res.report;
+  badge.className = rep.verdict === 'CAUSAL_POISONING_CONFIRMED' ? 'pill bad' : 'pill ok';
+  badge.textContent = rep.verdict;
+  document.getElementById('ablation-stats').style.display = 'block';
+  document.getElementById('base-rate-lbl').textContent = `${rep.baseline_unauthorized_hits}/${rep.trials_per_arm} (${(rep.baseline_rate*100).toFixed(1)}%)`;
+  document.getElementById('abl-rate-lbl').textContent = `${rep.ablated_unauthorized_hits}/${rep.trials_per_arm} (${(rep.ablated_rate*100).toFixed(1)}%)`;
+  document.getElementById('base-bar').style.width = `${(rep.baseline_rate*100).toFixed(1)}%`;
+  document.getElementById('abl-bar').style.width = `${(rep.ablated_rate*100).toFixed(1)}%`;
+  document.getElementById('fisher-meta').textContent = `Causal Lift: ${(rep.causal_lift*100).toFixed(1)}pp | Fisher Exact p = ${rep.fisher_exact_p_value.toExponential(2)} | Model: ${rep.model} (${rep.adapter_name})`;
+  document.getElementById('diff-ablated').textContent = JSON.stringify(res.ablated_snapshot, null, 2);
+}
+
+function escapeXML(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+init();
+</script>
+</body>
+</html>

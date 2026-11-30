@@ -1,0 +1,22 @@
+{
+  "name": "@agent-dfir/otel",
+  "version": "0.2.0",
+  "description": "Zero-dependency OpenTelemetry DFIR & W3C HMAC taint propagation SDK for TypeScript/Node.js AI agents and MCP servers",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "license": "Apache-2.0",
+  "keywords": ["dfir", "ai-security", "opentelemetry", "mcp", "vercel-ai", "multi-agent"]
+}

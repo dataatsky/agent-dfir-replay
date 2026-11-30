@@ -6,3 +6,7 @@ incident_report.md
 *.db-shm
 *.db-wal
 .DS_Store
+__pycache__/
+*.pyc
+dist/
+node_modules/

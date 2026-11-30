@@ -15,7 +15,8 @@ type StoreOptions struct {
 	PublicKeyHex  string // Optional out-of-band pinned Ed25519 public key hex for verification-only mode
 	DisableSign   bool   // Disable automatic Ed25519 collector keypair signing
 	Signer        *crypto.Signer
-	S3            *S3Config // Optional S3-compatible backend for CAS (falls back to DFIR_S3_ENDPOINT + DFIR_S3_BUCKET)
+	KMSProvider   crypto.KMSProvider // Optional Vault/AWS/GCP KMS provider for hardware-backed DEK wrapping
+	S3            *S3Config          // Optional S3-compatible backend for CAS (falls back to DFIR_S3_ENDPOINT + DFIR_S3_BUCKET)
 }
 
 // ForensicStore bundles the SQLite database, Span Store, Memory WAL, CAS, and cryptographic custody keys.
@@ -27,6 +28,7 @@ type ForensicStore struct {
 	WAL     *MemoryWAL
 	Signer  *crypto.Signer
 	Cipher  *crypto.EnvelopeCipher
+	KMS     *crypto.KMSEnvelopeCipher
 }
 
 // Open opens or initializes a ForensicStore at rootDir with automatic Ed25519 chain-of-custody signing
@@ -111,9 +113,22 @@ func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) 
 		}
 	}
 
+	var kmsCipher *crypto.KMSEnvelopeCipher
+	kmsProv := opts.KMSProvider
+	if kmsProv == nil {
+		kmsProv = kmsProviderFromEnv()
+	}
+	if kmsProv != nil {
+		kmsCipher, err = crypto.NewKMSEnvelopeCipher(kmsProv)
+		if err != nil {
+			return nil, fmt.Errorf("init kms envelope cipher: %w", err)
+		}
+	}
+
 	cas, err := NewCASWithOptions(CASOptions{
 		Backend: objBackend,
 		Cipher:  envCipher,
+		KMS:     kmsCipher,
 		Signer:  signer,
 	})
 	if err != nil {
@@ -138,5 +153,41 @@ func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) 
 		WAL:     wal,
 		Signer:  signer,
 		Cipher:  envCipher,
+		KMS:     kmsCipher,
 	}, nil
+}
+
+func kmsProviderFromEnv() crypto.KMSProvider {
+	switch os.Getenv("DFIR_KMS_PROVIDER") {
+	case "vault", "vault-transit":
+		if os.Getenv("VAULT_ADDR") != "" && os.Getenv("DFIR_KMS_KEY_ID") != "" {
+			return crypto.NewVaultTransitKMSProvider(
+				os.Getenv("VAULT_ADDR"),
+				os.Getenv("VAULT_TOKEN"),
+				os.Getenv("DFIR_VAULT_MOUNT"),
+				os.Getenv("DFIR_KMS_KEY_ID"),
+				os.Getenv("VAULT_NAMESPACE"),
+			)
+		}
+	case "aws", "aws-kms":
+		if os.Getenv("DFIR_KMS_KEY_ID") != "" {
+			return crypto.NewAWSKMSProvider(
+				os.Getenv("DFIR_KMS_KEY_ID"),
+				os.Getenv("AWS_REGION"),
+				os.Getenv("DFIR_KMS_ENDPOINT"),
+				os.Getenv("AWS_ACCESS_KEY_ID"),
+				os.Getenv("AWS_SECRET_ACCESS_KEY"),
+				os.Getenv("AWS_SESSION_TOKEN"),
+			)
+		}
+	case "gcp", "gcp-kms":
+		if os.Getenv("DFIR_KMS_KEY_ID") != "" && os.Getenv("DFIR_GCP_ACCESS_TOKEN") != "" {
+			return crypto.NewGCPCloudKMSProvider(
+				os.Getenv("DFIR_KMS_KEY_ID"),
+				os.Getenv("DFIR_KMS_ENDPOINT"),
+				os.Getenv("DFIR_GCP_ACCESS_TOKEN"),
+			)
+		}
+	}
+	return nil
 }

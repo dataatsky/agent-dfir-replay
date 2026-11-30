@@ -10,6 +10,7 @@
 [![CGO_ENABLED=0](https://img.shields.io/badge/Static_Binary-CGO__ENABLED%3D0-38BDF8?style=for-the-badge)](Makefile)
 [![Cryptography](https://img.shields.io/badge/Custody-AES--256--GCM_%2B_Ed25519-F59E0B?style=for-the-badge)](internal/crypto/custody.go)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-GenAI_%2B_W3C_MCP-6366F1?style=for-the-badge)](docs/instrumentation-guide.md)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
 
 <h3>Prove <em>why</em> an AI agent went rogue—with cryptographic custody and statistical proof.</h3>
 
@@ -135,37 +136,37 @@ Designed for production AI security teams, SOCs, and regulated industries:
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>🔐 Cryptographic Chain of Custody</h4>
+      <h4>🔐 Cryptographic Chain of Custody &amp; KMS</h4>
       <ul>
-        <li><strong>AES-256-GCM Envelope Encryption</strong> (<code>DFIR_ENCRYPTION_KEY</code> / <code>--encryption-key-file</code>) protects PII & secrets at rest</li>
+        <li><strong>AES-256-GCM + External KMS Custody</strong> — local KEK or hardware-backed <strong>HashiCorp Vault Transit</strong>, <strong>AWS KMS</strong>, and <strong>GCP Cloud KMS</strong></li>
         <li><strong>Ed25519 Non-Repudiation</strong> across CAS blobs, SQLite spans, WAL rows, and Markdown reports</li>
         <li><strong>Out-of-Band Key Pinning</strong> (<code>DFIR_SIGNING_PRIVATE_KEY</code> + <code>verify --public-key</code>) &amp; WAL head-checkpoint anchoring</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h4>🌐 Polyglot &amp; Cloud-Native Integration</h4>
+      <h4>🌐 Zero-Touch Capture &amp; Polyglot SDKs</h4>
       <ul>
-        <li><strong>HMAC-SHA256 W3C <code>tracestate</code></strong> propagation across HTTP &amp; <strong>MCP JSON-RPC <code>_meta</code></strong> (fails closed on spoofed headers)</li>
-        <li><strong>OTLP/JSON Ingestion</strong> for Python (LangGraph/CrewAI), TypeScript, and OTel Collectors</li>
-        <li><strong>S3/MinIO CAS Backend</strong> with AWS SigV4, STS <code>AWS_SESSION_TOKEN</code>, and full pagination</li>
+        <li><strong>Live OTLP Collector (<code>dfir-replay serve</code>)</strong> — streams <code>/v1/traces</code>, <code>/v1/snapshots</code>, and <code>/v1/memory-wal</code> straight into signed storage</li>
+        <li><strong>Transparent LLM &amp; MCP Proxy (<code>dfir-replay proxy</code>)</strong> — captures snapshots &amp; injects HMAC W3C headers with <strong>zero agent code changes</strong></li>
+        <li><strong>Installable SDKs</strong> — zero-dep <a href="sdk/python"><code>agent-dfir</code> (Python / LangGraph / OpenAI Agents)</a> &amp; <a href="sdk/typescript"><code>@agent-dfir/otel</code> (TypeScript / Node)</a></li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>📊 Statistical &amp; Legal Rigor</h4>
+      <h4>📊 Statistical Rigor, SIEM &amp; CI Security Gate</h4>
       <ul>
-        <li><strong>Automated <code>--sweep</code></strong> with Holm–Bonferroni correction &amp; split-payload joint probes</li>
-        <li><strong>Custom Tool &amp; Regex Rules</strong> (<code>--target-tool http_post --arg-regex</code>) + <code>--config</code> corporate domain policies</li>
-        <li><strong>Persisted <code>.jsonl</code> Working Papers</strong> logging every trial's seed, latency, reasoning, and tool calls</li>
+        <li><strong>7 Model Replay Adapters</strong> — <code>mock</code>, <code>openai</code>, <code>anthropic</code>, <code>gemini</code>, <code>azure</code>, <code>bedrock</code> (SigV4), and local <code>ollama</code></li>
+        <li><strong>SIEM &amp; SOAR Export (<code>export-siem</code>)</strong> — native <strong>OCSF v1.3</strong>, <strong>CEF:0</strong>, and <strong>SARIF 2.1.0</strong> + direct Splunk/Datadog/Elastic webhook push</li>
+        <li><strong>CI Regression Gate (<code>dfir-replay eval</code>)</strong> — block PRs when untrusted context increases unauthorized tool-call rates</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h4>🚀 Production Examples Included</h4>
+      <h4>🖥️ Visual Explorer &amp; Hardened Delivery</h4>
       <ul>
-        <li><a href="examples/enterprise-http-mcp/main.go"><strong>Go HTTP + MCP Server</strong></a> with HMAC taint &amp; egress block gate</li>
-        <li><a href="examples/enterprise-deploy/k8s-cronjob-verify.yaml"><strong>Kubernetes Hourly Custody CronJob</strong></a> &amp; <a href="examples/enterprise-deploy/docker-compose.minio.yaml"><strong>MinIO S3 Stack</strong></a></li>
-        <li><a href="examples/otel-collector/otel-collector-config.yaml"><strong>OTel Collector Pipeline</strong></a> &amp; <a href="examples/python-langgraph-otel/instrument_agent.py"><strong>Python/LangGraph Exporter</strong></a></li>
+        <li><strong>Embedded Web Case Explorer (<code>dfir-replay ui</code>)</strong> — air-gapped single-binary dark-mode UI with interactive SVG taint DAG, live ablation &amp; prompt diff</li>
+        <li><strong>Signed Releases &amp; Supply Chain</strong> — cross-compiled static binaries, SPDX SBOMs, Homebrew formula, and Cosign-signed multi-arch GHCR containers</li>
+        <li><a href="examples/enterprise-http-mcp/main.go"><strong>Go HTTP + MCP Server</strong></a>, <a href="examples/enterprise-deploy/k8s-cronjob-verify.yaml"><strong>K8s CronJob</strong></a> &amp; <a href="examples/enterprise-deploy/docker-compose.minio.yaml"><strong>MinIO S3 Stack</strong></a></li>
       </ul>
     </td>
   </tr>
@@ -197,25 +198,37 @@ go run ./examples/enterprise-http-mcp
 ```text
 agent-dfir-replay/
 ├── cmd/
-│   ├── dfir-replay/          # CLI: trace, ablate, export-report, wal-diff, ingest, keygen, verify, scenario, tutorial
+│   ├── dfir-replay/          # CLI: trace, ablate, eval, serve, proxy, ui, export-report, export-siem, verify, tutorial
 │   └── scenario-poisoning/   # Standalone Day 1 -> Day 14 memory poisoning lab runner
 ├── internal/
 │   ├── config/               # Enterprise JSON policy & custody configuration loader
-│   ├── crypto/               # AES-256-GCM envelope encryption & Ed25519 chain-of-custody
+│   ├── crypto/               # AES-256-GCM envelope encryption, Vault/AWS/GCP KMS custody & Ed25519 signing
 │   ├── schema/               # Strongly-typed spans, CAS snapshots, WAL diffs, sweep & ablation reports
 │   ├── telemetry/            # OTel GenAI+DFIR tracer, HMAC W3C HTTP/MCP propagation, OTLP importer
+│   ├── server/               # Live OTLP/HTTP forensic collector (`serve`) & transparent LLM/MCP proxy (`proxy`)
+│   ├── ui/                   # Embedded single-binary dark-mode Forensic Case Explorer Web UI (`ui`)
 │   ├── sqlite/               # CGo-free concurrency-safe SQLite3 transactional interface
 │   ├── store/                # Immutable CAS (FS + AWS SigV4 S3), append-only TraceDB & MemoryWAL
-│   ├── engine/               # Backward Taint-Walker, concurrent Ablation/Sweep, Mock/OpenAI/Anthropic adapters
-│   ├── report/               # Console renderers & Ed25519-signed Markdown + Mermaid reports
+│   ├── engine/               # Taint-Walker, Ablation/Sweep, CI Eval Gate & 7 LLM adapters (Mock/OpenAI/Anthropic/Gemini/Azure/Bedrock/Ollama)
+│   ├── report/               # Console, signed Markdown+Mermaid, and OCSF/CEF/SARIF SIEM exporters
 │   ├── tutorial/             # Interactive 5-module terminal DFIR training lab
 │   └── cli/                  # Subcommand router & flag handling
+├── sdk/
+│   ├── python/               # Zero-dep `agent-dfir` package (LangChain/LangGraph/OpenAI Agents callbacks & W3C HMAC)
+│   └── typescript/           # Zero-dep `@agent-dfir/otel` package (Vercel AI/MCP middleware & W3C HMAC)
+├── packaging/homebrew/       # Homebrew formula (`dfir-replay.rb`)
 ├── lab/                      # Instrumented 2-agent lab (ResearcherAgent -> ActionAgent) & 4 attack scenarios
-├── examples/                 # Go HTTP/MCP server, Python/LangGraph, OTel Collector, K8s CronJob, MinIO compose
+├── examples/                 # Go HTTP/MCP server, Python/LangGraph, OTel Collector, K8s CronJob, MinIO, Eval Gate
 ├── docs/                     # Tutorial, Enterprise Guide, Architecture, CLI Reference, Instrumentation Guide, & Visuals
-├── tests/                    # 33 unit, statistical, cryptographic, S3, OTLP, security-regression, & E2E tests
-├── Dockerfile                # Multi-stage hardened non-root container build
-└── .github/workflows/ci.yml  # Automated Go vet, test suite, and end-to-end verification
+├── tests/                    # Full unit, statistical, cryptographic, KMS, proxy, UI, SIEM, eval, & E2E test suites
+├── Dockerfile                # Hardened alpine:3.21 non-root container with OCI labels & HEALTHCHECK
+└── .github/workflows/        # CI (`ci.yml`), Security (`security.yml`), and Cosign/SBOM Release (`release.yml`)
 ```
 
 </details>
+
+---
+
+## 📄 License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (see also [NOTICE](NOTICE)).
