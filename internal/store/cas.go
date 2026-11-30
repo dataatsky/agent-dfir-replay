@@ -210,7 +210,7 @@ func (c *CAS) readAndVerifyLocked(ctx context.Context, objKey, sigKey, expectedD
 		}
 		plaintext, err = c.cipher.Decrypt(storedBytes, expectedDigest)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrTamperedCASBlob, err)
+			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
 		}
 	}
 
@@ -239,7 +239,7 @@ func (c *CAS) readAndVerifyLocked(ctx context.Context, objKey, sigKey, expectedD
 			trustedPub = c.signer.PublicKeyHex()
 		}
 		if err := crypto.VerifyManifest(manifest, "cas_snapshot", expectedDigest, trustedPub); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrTamperedCASBlob, err)
+			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
 		}
 	} else if c.signer != nil {
 		return nil, fmt.Errorf("%w: missing required ed25519 signature for %s", ErrTamperedCASBlob, expectedDigest)
@@ -323,7 +323,7 @@ func isValidHexDigest(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
 			return false
 		}
 	}

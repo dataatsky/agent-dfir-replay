@@ -28,7 +28,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer os.RemoveAll(workDir)
+	defer func() { _ = os.RemoveAll(workDir) }()
 
 	// 1. Enterprise Domain Policy: trust acme.com & acme.internal (everything else is external egress).
 	engine.SetCorporateDomains([]string{"acme.com", "acme.internal"}, []string{"acme.internal"})
@@ -42,7 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	hmacSecret := "prod-cluster-tracestate-hmac-key-2026"
+	hmacSecret := "prod-cluster-tracestate-hmac-key-2026" // #nosec G101 -- demo placeholder secret
 	_ = os.Setenv("DFIR_TRACESTATE_SECRET", hmacSecret)
 
 	storeDir := filepath.Join(workDir, ".forensic")

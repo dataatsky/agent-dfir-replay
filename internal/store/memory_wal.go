@@ -406,7 +406,7 @@ func (w *MemoryWAL) VerifyChain() (int, error) {
 		}
 		if r.Signature != "" {
 			if err := crypto.VerifyDetachedString(r.Signature, "wal_record", r.WALHash, trustedPub); err != nil {
-				return 0, fmt.Errorf("%w at seq_id=%d: %v", ErrTamperedWALChain, r.SeqID, err)
+				return 0, fmt.Errorf("%w at seq_id=%d: %w", ErrTamperedWALChain, r.SeqID, err)
 			}
 		} else if w.signer != nil {
 			return 0, fmt.Errorf("%w at seq_id=%d: missing required ed25519 signature", ErrTamperedWALChain, r.SeqID)

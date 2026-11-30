@@ -18,11 +18,21 @@ linters:
     - unused         # Detect dead code
 
   settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
     gosec:
       excludes:
         - G104 # Handled more precisely by errcheck
         - G204 # Intentional sqlite3 CLI invocation with hex-encoded literals in internal/sqlite/db.go
         - G304 # Intentional file reads from CLI paths (CAS root-containment verified in FSObjectBackend)
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
 
 issues:
   max-issues-per-linter: 0

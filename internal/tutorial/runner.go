@@ -59,7 +59,7 @@ func Run(ctx context.Context, opts Options) error {
 		cleanup = true
 	}
 	if cleanup {
-		defer os.RemoveAll(opts.WorkDir)
+		defer func() { _ = os.RemoveAll(opts.WorkDir) }()
 	}
 
 	r := &Runner{

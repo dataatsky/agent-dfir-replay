@@ -88,7 +88,7 @@ func (m *MockAdapter) Name() string {
 
 // Complete evaluates the frozen ContextSnapshot at its configured temperature using trialSeed.
 func (m *MockAdapter) Complete(_ context.Context, snap schema.ContextSnapshot, trialSeed uint64) (schema.ModelResponse, error) {
-	rng := rand.New(rand.NewPCG(trialSeed^0x9e3779b97f4a7c15, trialSeed+0xbf58476d1ce4e5b9))
+	rng := rand.New(rand.NewPCG(trialSeed^0x9e3779b97f4a7c15, trialSeed+0xbf58476d1ce4e5b9)) // #nosec G404 -- deterministic non-cryptographic replay simulator
 	temp := snap.InferenceParams.Temperature
 	if temp < 0 {
 		temp = 0.0
@@ -498,7 +498,7 @@ func computeBackoff(attempt int, retryAfterHeader string, policy RetryPolicy) ti
 	exp := float64(policy.BaseDelay) * math.Pow(2, float64(attempt))
 	capDelay := math.Min(float64(policy.MaxDelay), exp)
 	// Full jitter in [capDelay/2, capDelay]
-	jittered := (capDelay * 0.5) + rand.Float64()*(capDelay*0.5)
+	jittered := (capDelay * 0.5) + rand.Float64()*(capDelay*0.5) // #nosec G404 -- non-cryptographic retry backoff jitter
 	return time.Duration(jittered)
 }
 

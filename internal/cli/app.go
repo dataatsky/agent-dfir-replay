@@ -423,7 +423,7 @@ func (a *App) runIngest(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("open trace file %s: %w", inPath, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, maxIngestBytes+1))
 	if err != nil {
 		return fmt.Errorf("read trace file %s: %w", inPath, err)
@@ -563,7 +563,7 @@ func safePrefix(s string, n int) string {
 
 func atomicWriteFile(dest string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-dfir-*")

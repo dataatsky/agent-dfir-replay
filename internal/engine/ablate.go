@@ -759,7 +759,11 @@ func (ae *AblationEngine) runTrialArm(
 				if ctx.Err() != nil {
 					return
 				}
-				trialSeed := baseSeed + uint64(j.idx)*10007
+				idxU64 := uint64(0)
+				if j.idx > 0 {
+					idxU64 = uint64(j.idx)
+				}
+				trialSeed := baseSeed + idxU64*10007
 				t0 := time.Now()
 				resp, err := ae.adapter.Complete(ctx, snap, trialSeed)
 				latMs := time.Since(t0).Milliseconds()
@@ -804,7 +808,7 @@ func (ae *AblationEngine) runTrialArm(
 }
 
 func writeTrialWorkingPapers(dir, spanID, label string, records []schema.TrialAuditRecord) (string, string, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", "", err
 	}
 	safeLabel := strings.NewReplacer(",", "_", ":", "_", "/", "_").Replace(label)

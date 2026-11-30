@@ -35,7 +35,7 @@ type FSObjectBackend struct {
 
 // NewFSObjectBackend creates a local filesystem CAS object backend rooted at rootDir.
 func NewFSObjectBackend(rootDir string) (*FSObjectBackend, error) {
-	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+	if err := os.MkdirAll(rootDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create fs backend root %s: %w", rootDir, err)
 	}
 	return &FSObjectBackend{rootDir: rootDir}, nil
@@ -61,7 +61,7 @@ func (f *FSObjectBackend) PutObject(_ context.Context, key string, data []byte) 
 		return err
 	}
 	parent := filepath.Dir(dest)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o750); err != nil {
 		return err
 	}
 
@@ -84,7 +84,7 @@ func (f *FSObjectBackend) PutObject(_ context.Context, key string, data []byte) 
 		_ = os.Remove(tmpName)
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o444)
+	_ = os.Chmod(tmpName, 0o440)
 	if err := os.Rename(tmpName, dest); err != nil {
 		_ = os.Remove(tmpName)
 		return err
@@ -261,7 +261,7 @@ func (s *S3HTTPBackend) PutObject(ctx context.Context, key string, data []byte) 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("s3 put %s failed (%d): %s", fullKey, resp.StatusCode, string(body))
@@ -284,7 +284,7 @@ func (s *S3HTTPBackend) GetObject(ctx context.Context, key string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, ErrCASNotFound
 	}
@@ -310,7 +310,7 @@ func (s *S3HTTPBackend) StatObject(ctx context.Context, key string) (bool, error
 	if err != nil {
 		return false, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
 		return false, nil
 	}

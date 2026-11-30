@@ -404,7 +404,7 @@ func VerifyMarkdownReport(signedMarkdown string, trustedPubHex string) (*crypto.
 	jsonPart := strings.TrimSuffix(strings.TrimPrefix(footerLine, reportSigPrefix), reportSigSuffix)
 	var manifest crypto.SignatureManifest
 	if err := json.Unmarshal([]byte(jsonPart), &manifest); err != nil {
-		return nil, fmt.Errorf("%w: invalid signature json: %v", crypto.ErrInvalidSignature, err)
+		return nil, fmt.Errorf("%w: invalid signature json: %w", crypto.ErrInvalidSignature, err)
 	}
 
 	sum := sha256.Sum256([]byte(body))

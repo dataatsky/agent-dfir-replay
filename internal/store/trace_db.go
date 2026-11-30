@@ -189,7 +189,7 @@ func (t *TraceDB) VerifySpans() (int, error) {
 		}
 		if r.Signature != "" {
 			if err := crypto.VerifyDetachedString(r.Signature, "otel_span", r.SpanHash, trustedPub); err != nil {
-				return 0, fmt.Errorf("%w on span %s: %v", ErrTamperedSpan, r.SpanID, err)
+				return 0, fmt.Errorf("%w on span %s: %w", ErrTamperedSpan, r.SpanID, err)
 			}
 		} else if t.signer != nil {
 			return 0, fmt.Errorf("%w on span %s: missing required ed25519 signature", ErrTamperedSpan, r.SpanID)

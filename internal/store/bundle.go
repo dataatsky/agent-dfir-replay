@@ -37,7 +37,7 @@ func Open(rootDir string) (*ForensicStore, error) {
 
 // OpenWithOptions opens or initializes a ForensicStore at rootDir with explicit StoreOptions.
 func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) {
-	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+	if err := os.MkdirAll(rootDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create forensic store root %s: %w", rootDir, err)
 	}
 

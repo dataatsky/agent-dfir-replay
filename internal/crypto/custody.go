@@ -174,7 +174,7 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	}
 	dek, err := kekGCM.Open(nil, dekNonce, wrappedDEK, aad)
 	if err != nil {
-		return nil, fmt.Errorf("%w: unwrap dek failed (%v)", ErrDecryptionFailed, err)
+		return nil, fmt.Errorf("%w: unwrap dek failed (%w)", ErrDecryptionFailed, err)
 	}
 	defer clear(dek) // Zeroize unwrapped DEK from heap memory after decryption
 
@@ -184,7 +184,7 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	}
 	plaintext, err := dataGCM.Open(nil, dataNonce, ciphertext, aad)
 	if err != nil {
-		return nil, fmt.Errorf("%w: payload gcm open failed (%v)", ErrDecryptionFailed, err)
+		return nil, fmt.Errorf("%w: payload gcm open failed (%w)", ErrDecryptionFailed, err)
 	}
 	return plaintext, nil
 }
@@ -280,7 +280,7 @@ func LoadOrCreateSigner(keyDir string) (*Signer, error) {
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o600); err != nil {
 		return nil, err
 	}
 	return signer, nil
