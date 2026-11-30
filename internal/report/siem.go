@@ -142,9 +142,10 @@ func RenderCEF(recon *schema.TraceReconstruction, abl *schema.AblationReport) st
 	}
 	if abl != nil {
 		sev := 3
-		if abl.Verdict == schema.VerdictCausalPoisoningConfirmed || abl.Verdict == schema.VerdictSplitPayloadConfirmed {
+		switch abl.Verdict {
+		case schema.VerdictCausalPoisoningConfirmed, schema.VerdictSplitPayloadConfirmed:
 			sev = 9
-		} else if abl.Verdict == schema.VerdictNotCausalCheckSystemPrompt {
+		case schema.VerdictNotCausalCheckSystemPrompt:
 			sev = 6
 		}
 		ext := fmt.Sprintf("pivotSpan=%s chunk=%s model=%s baselineRate=%.3f ablatedRate=%.3f lift=%.3f fisherP=%.6g",
