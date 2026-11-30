@@ -18,7 +18,32 @@ import (
 	"time"
 )
 
-const defaultCommandTimeout = 30 * time.Second
+const (
+	defaultCommandTimeout = 30 * time.Second
+	maxBusyRetries        = 8
+)
+
+func isSQLiteBusyError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "database is locked") ||
+		strings.Contains(lower, "database is busy") ||
+		strings.Contains(lower, "database table is locked")
+}
+
+func waitBusyBackoff(ctx context.Context, attempt int) error {
+	delay := time.Duration(15<<attempt) * time.Millisecond
+	if delay > 500*time.Millisecond {
+		delay = 500 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // DB manages serialized, timeout-bounded access to a SQLite3 database file.
 type DB struct {
@@ -67,20 +92,30 @@ func (db *DB) ExecContext(ctx context.Context, sqlScript string) error {
 	defer db.mu.Unlock()
 
 	fullSQL := "PRAGMA busy_timeout=10000;\nPRAGMA foreign_keys=ON;\n" + sqlScript + "\n"
-	cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", db.path)
-	cmd.Stdin = strings.NewReader(fullSQL)
-	var stderr bytes.Buffer
-	var stdout bytes.Buffer
-	cmd.Stderr = &stderr
-	cmd.Stdout = &stdout
+	for attempt := range maxBusyRetries {
+		cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", db.path)
+		cmd.Stdin = strings.NewReader(fullSQL)
+		var stderr bytes.Buffer
+		var stdout bytes.Buffer
+		cmd.Stderr = &stderr
+		cmd.Stdout = &stdout
 
-	if err := cmd.Run(); err != nil {
+		err := cmd.Run()
+		if err == nil {
+			return nil
+		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("sqlite exec cancelled/timed out: %w", ctx.Err())
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
+		}
+		if isSQLiteBusyError(msg) && attempt < maxBusyRetries-1 {
+			if waitErr := waitBusyBackoff(ctx, attempt); waitErr != nil {
+				return fmt.Errorf("sqlite exec cancelled/timed out: %w", waitErr)
+			}
+			continue
 		}
 		return fmt.Errorf("sqlite exec failed: %s (%w)", msg, err)
 	}
@@ -99,29 +134,40 @@ func QueryJSONContext[T any](ctx context.Context, db *DB, query string) ([]T, er
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", "-json", db.path, query)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	for attempt := range maxBusyRetries {
+		cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", "-json", db.path, query)
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", ctx.Err())
+		err := cmd.Run()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", ctx.Err())
+			}
+			msg := strings.TrimSpace(stderr.String())
+			if isSQLiteBusyError(msg) && attempt < maxBusyRetries-1 {
+				if waitErr := waitBusyBackoff(ctx, attempt); waitErr != nil {
+					return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", waitErr)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("sqlite query failed: %s (%w)", msg, err)
 		}
-		return nil, fmt.Errorf("sqlite query failed: %s (%w)", strings.TrimSpace(stderr.String()), err)
-	}
 
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if len(raw) == 0 {
-		return nil, nil
-	}
+		raw := bytes.TrimSpace(stdout.Bytes())
+		if len(raw) == 0 {
+			return nil, nil
+		}
 
-	var rows []T
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, fmt.Errorf("decode sqlite json output: %w", err)
+		var rows []T
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return nil, fmt.Errorf("decode sqlite json output: %w", err)
+		}
+		return rows, nil
 	}
-	return rows, nil
+	return nil, nil
 }
 
 // IntegrityCheck runs SQLite's PRAGMA quick_check to detect B-tree or page corruption.
