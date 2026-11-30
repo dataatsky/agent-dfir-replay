@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
     -o /out/scenario-poisoning ./cmd/scenario-poisoning
 
-FROM alpine:3.21
+FROM alpine:3.24
 
 ARG VERSION=dev
 ARG COMMIT=none
