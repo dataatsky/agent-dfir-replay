@@ -23,6 +23,7 @@
   <a href="#-how-counterfactual-ablation-proves-causation"><strong>How It Works</strong></a> &nbsp;·&nbsp;
   <a href="#-architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
   <a href="#-enterprise-ready-out-of-the-box"><strong>Enterprise</strong></a> &nbsp;·&nbsp;
+  <a href="#-threat-model--multi-tenant-isolation"><strong>Threat Model &amp; Isolation</strong></a> &nbsp;·&nbsp;
   <a href="docs/tutorial.md"><strong>Hands-On Tutorial</strong></a> &nbsp;·&nbsp;
   <a href="docs/cli-reference.md"><strong>CLI Reference</strong></a>
 </p>
@@ -177,6 +178,54 @@ Run the live Go Enterprise HTTP + MCP + AES-256-GCM + Pinned-PubKey example:
 ```bash
 go run ./examples/enterprise-http-mcp
 ```
+
+---
+
+## 🛡️ Threat Model & Multi-Tenant Isolation
+
+### Threat Model
+
+| Adversary / Threat | Attack Vector | Enforced Defense in `agent-dfir-replay` |
+| :--- | :--- | :--- |
+| **External Attacker** *(Indirect Injection & Sleeper Poisoning)* | Malicious text in tickets/docs/PDFs persists into vector memory (Day 1) and triggers privileged tools in a clean session (Day 14). | Backward Taint-Walk (`dfir.taint.inherited` + WAL time-pivot) and statistical Counterfactual Ablation (`Fisher p < 0.05`, Holm–Bonferroni `--sweep`, split-payload joint probes). |
+| **Compromised Upstream Agent** *(Provenance Laundering)* | Strips `taint` flags, forges `tracestate` / MCP `_meta` headers, or escalates OAuth scopes across agent handoffs. | HMAC-SHA256 authenticated W3C `tracestate` that **fails closed** (`untrusted_external`, `tainted=true`), plus `PROVENANCE_STRIPPED_HANDOFF` and `OVERPRIVILEGED_TAINTED_DELEGATION` detectors. |
+| **Post-Breach Tampering & Anti-Forensics** | Modifies/deletes spans or WAL rows, swaps CAS blobs, or injects `</chunk>` tags to break ablation parsing. | SQLite `BEFORE UPDATE`/`DELETE` immutability triggers, SHA-256 WAL hash chains, per-artifact **Ed25519** signatures, out-of-band `--public-key` pinning, S3 Object Lock (WORM), and escaped chunk delimiters (`&lt;/chunk`). |
+| **Cross-Tenant Leakage & Replay Abuse** | Probing CAS hash existence across tenants (dedup oracle), transplanting wrapped DEKs, or triggering OOM/path traversal via replay APIs. | Per-tenant storage prefixes & KMS keys (**no cross-tenant dedup**), AAD-bound DEK wrapping (`dfir.cas.v1:<sha256>`), strict filename allowlisting + `filepath.Abs` containment, and bounded worker pools. |
+
+> **Trust Boundary & Residual Risk:** If an attacker gains root on the live collector host, they could suppress *future* ingestion; past evidence remains tamper-evident via **external KMS custody** (Vault/AWS/GCP KMS), **S3 Object Lock (WORM)**, and **offline auditor verification** (`dfir-replay verify --public-key` on a separate node).
+
+### Multi-Tenant Isolation (CAS Snapshots & Memory WALs)
+
+In a multi-tenant SaaS or shared enterprise AI platform, **CAS snapshots and Memory WALs must never share a hash chain, encryption key, or deduplication namespace**:
+
+```mermaid
+flowchart LR
+    subgraph Ingest["Tenant-Scoped Ingress (mTLS / OIDC -> tenant_id)"]
+        A["Tenant A Agents"] -->|Bearer / mTLS| C1["Collector / Proxy (Tenant A)"]
+        B["Tenant B Agents"] -->|Bearer / mTLS| C2["Collector / Proxy (Tenant B)"]
+    end
+
+    subgraph Crypto["Isolated Cryptographic Custody"]
+        KA["KMS KEK-A + Ed25519 Key-A"]
+        KB["KMS KEK-B + Ed25519 Key-B"]
+    end
+
+    subgraph Storage["Physically Partitioned Evidence Planes"]
+        direction TB
+        SA["S3: tenants/tenant-a/cas/ (WORM)\nLedger: tenants/tenant-a/forensic.db\nIndependent WAL SHA-256 Chain A"]
+        SB["S3: tenants/tenant-b/cas/ (WORM)\nLedger: tenants/tenant-b/forensic.db\nIndependent WAL SHA-256 Chain B"]
+    end
+
+    C1 --> KA --> SA
+    C2 --> KB --> SB
+```
+
+| Isolation Layer | How CAS Snapshots Are Isolated | How Memory WALs & Spans Are Isolated |
+| :--- | :--- | :--- |
+| **1. Storage Partitioning** | Dedicated S3 prefix (`DFIR_S3_PREFIX=tenants/<tid>/cas/`) or bucket enforced by IAM ABAC (`s3:prefix == tenants/${aws:PrincipalTag/tenant_id}/*`). **Zero cross-tenant deduplication** prevents convergent-hash probing. | Dedicated per-tenant ledger (`--store /var/lib/dfir/tenants/<tid>/forensic.db` or per-tenant DB schema) so `memory_wal` `seq_id` and SHA-256 hash chains never interleave across tenants. |
+| **2. Cryptographic Custody** | Per-tenant KMS KEK (`DFIR_KMS_KEY_ID=dfir-kek-<tid>`) wraps a fresh ephemeral 256-bit DEK per snapshot with AAD / KMS `EncryptionContext` binding — preventing ciphertext or DEK transplantation. | Dedicated per-tenant **Ed25519** signing keypair & pinned verifier public key; compromising or rotating one tenant's key never affects another tenant's chain-of-custody. |
+| **3. Offboarding & Retention** | Deleting/destroying `dfir-kek-<tid>` **crypto-shreds** all Tenant `<tid>` snapshots immediately (GDPR/CCPA compliance) even under immutable S3 Object Lock. | Dropping Tenant `<tid>`'s isolated WAL database cleanly purges tenant telemetry without invalidating any other tenant's SHA-256 hash chain. |
+| **4. Replay & Investigator RBAC** | `dfir-replay ablate` and `dfir-replay ui` run with tenant-scoped read-only IAM + KMS `Decrypt` permissions, ensuring an investigator cannot dereference another tenant's `cas+enc://` URI. | `trace` and `wal-diff` resolve exclusively against the tenant's isolated store root and pinned public key. |
 
 ---
 
