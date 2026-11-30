@@ -7,12 +7,17 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/agent-dfir/dfir-replay/internal/store"
 	"github.com/agent-dfir/dfir-replay/lab"
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	storeDir := flag.String("store", ".forensic", "Forensic evidence store directory")
 	clean := flag.Bool("clean", true, "Remove existing store directory before simulation")
 	flag.Parse()
@@ -27,7 +32,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	res, err := lab.RunTimeShiftedPoisoningScenario(context.Background(), fsStore)
+	res, err := lab.RunTimeShiftedPoisoningScenario(ctx, fsStore)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "scenario failed: %v\n", err)
 		os.Exit(1)

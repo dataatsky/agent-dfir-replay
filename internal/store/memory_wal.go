@@ -96,6 +96,9 @@ END;
 	if err := db.Exec(ddl); err != nil {
 		return nil, fmt.Errorf("init memory_wal schema: %w", err)
 	}
+	if err := db.EnsureColumn("memory_wal", "signature", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, fmt.Errorf("migrate memory_wal.signature: %w", err)
+	}
 	return &MemoryWAL{db: db, signer: signer}, nil
 }
 
@@ -131,109 +134,123 @@ func (w *MemoryWAL) Append(in WALAppendInput) (schema.MemoryWALRecord, error) {
 		in.DocumentVersion = "v1"
 	}
 
-	prevWALHash := genesisWALHash
-	lastRows, err := sqlite.QueryJSON[walRow](w.db, `SELECT * FROM memory_wal ORDER BY seq_id DESC LIMIT 1;`)
-	if err != nil {
-		return schema.MemoryWALRecord{}, err
-	}
-	var nextSeq int64 = 1
-	if len(lastRows) > 0 {
-		prevWALHash = lastRows[0].WALHash
-		nextSeq = lastRows[0].SeqID + 1
-	}
-
-	prevContentSHA := ""
-	memRows, err := sqlite.QueryJSON[walRow](
-		w.db,
-		fmt.Sprintf(`SELECT * FROM memory_wal WHERE memory_id = %s ORDER BY seq_id DESC LIMIT 1;`, sqlite.Text(in.MemoryID)),
-	)
-	if err != nil {
-		return schema.MemoryWALRecord{}, err
-	}
-	if len(memRows) > 0 {
-		prevContentSHA = memRows[0].ContentSHA256
-	}
-
-	contentSum := sha256.Sum256([]byte(in.Content))
-	contentSHA := hex.EncodeToString(contentSum[:])
-
-	preview := strings.TrimSpace(in.Content)
-	if len(preview) > 120 {
-		preview = preview[:117] + "..."
-	}
-
-	tsStr := in.Timestamp.Format(time.RFC3339Nano)
-	walHash := computeWALEntryHash(
-		nextSeq,
-		in.MemoryID,
-		string(in.Operation),
-		tsStr,
-		in.OriginTraceID,
-		in.OriginSpanID,
-		in.Principal,
-		in.SourceURI,
-		in.DocumentVersion,
-		string(in.TrustLevel),
-		contentSHA,
-		prevContentSHA,
-		prevWALHash,
-	)
-
-	sig := ""
-	if w.signer != nil && w.signer.CanSign() {
-		sig, err = w.signer.SignDetachedString("wal_record", walHash)
+	const maxAppendRetries = 12
+	var lastErr error
+	for attempt := 0; attempt < maxAppendRetries; attempt++ {
+		prevWALHash := genesisWALHash
+		lastRows, err := sqlite.QueryJSON[walRow](w.db, `SELECT * FROM memory_wal ORDER BY seq_id DESC LIMIT 1;`)
 		if err != nil {
-			return schema.MemoryWALRecord{}, fmt.Errorf("sign wal entry: %w", err)
+			lastErr = err
+			time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+			continue
 		}
-	}
+		var nextSeq int64 = 1
+		if len(lastRows) > 0 {
+			prevWALHash = lastRows[0].WALHash
+			nextSeq = lastRows[0].SeqID + 1
+		}
 
-	stmt := fmt.Sprintf(`INSERT INTO memory_wal (
-		seq_id, memory_id, operation, timestamp, origin_trace_id, origin_span_id,
-		principal, source_uri, document_version, trust_level,
-		content_sha256, prev_content_sha256, content_preview, content_full,
-		prev_wal_hash, wal_hash, signature
-	) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);`,
-		sqlite.Int64(nextSeq),
-		sqlite.Text(in.MemoryID),
-		sqlite.Text(string(in.Operation)),
-		sqlite.Text(tsStr),
-		sqlite.Text(in.OriginTraceID),
-		sqlite.Text(in.OriginSpanID),
-		sqlite.Text(in.Principal),
-		sqlite.Text(in.SourceURI),
-		sqlite.Text(in.DocumentVersion),
-		sqlite.Text(string(in.TrustLevel)),
-		sqlite.Text(contentSHA),
-		sqlite.Text(prevContentSHA),
-		sqlite.Text(preview),
-		sqlite.Text(in.Content),
-		sqlite.Text(prevWALHash),
-		sqlite.Text(walHash),
-		sqlite.Text(sig),
-	)
-	if err := w.db.Exec(stmt); err != nil {
-		return schema.MemoryWALRecord{}, err
-	}
+		prevContentSHA := ""
+		memRows, err := sqlite.QueryJSON[walRow](
+			w.db,
+			fmt.Sprintf(`SELECT * FROM memory_wal WHERE memory_id = %s ORDER BY seq_id DESC LIMIT 1;`, sqlite.Text(in.MemoryID)),
+		)
+		if err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+			continue
+		}
+		if len(memRows) > 0 {
+			prevContentSHA = memRows[0].ContentSHA256
+		}
 
-	return schema.MemoryWALRecord{
-		SeqID:             nextSeq,
-		MemoryID:          in.MemoryID,
-		Operation:         in.Operation,
-		Timestamp:         in.Timestamp,
-		OriginTraceID:     in.OriginTraceID,
-		OriginSpanID:      in.OriginSpanID,
-		Principal:         in.Principal,
-		SourceURI:         in.SourceURI,
-		DocumentVersion:   in.DocumentVersion,
-		TrustLevel:        in.TrustLevel,
-		ContentSHA256:     contentSHA,
-		PrevContentSHA256: prevContentSHA,
-		ContentPreview:    preview,
-		ContentFull:       in.Content,
-		PrevWALHash:       prevWALHash,
-		WALHash:           walHash,
-		Signature:         sig,
-	}, nil
+		contentSum := sha256.Sum256([]byte(in.Content))
+		contentSHA := hex.EncodeToString(contentSum[:])
+
+		preview := strings.TrimSpace(in.Content)
+		if len(preview) > 120 {
+			preview = preview[:117] + "..."
+		}
+
+		tsStr := in.Timestamp.Format(time.RFC3339Nano)
+		walHash := computeWALEntryHash(
+			nextSeq,
+			in.MemoryID,
+			string(in.Operation),
+			tsStr,
+			in.OriginTraceID,
+			in.OriginSpanID,
+			in.Principal,
+			in.SourceURI,
+			in.DocumentVersion,
+			string(in.TrustLevel),
+			contentSHA,
+			prevContentSHA,
+			prevWALHash,
+		)
+
+		sig := ""
+		if w.signer != nil && w.signer.CanSign() {
+			sig, err = w.signer.SignDetachedString("wal_record", walHash)
+			if err != nil {
+				return schema.MemoryWALRecord{}, fmt.Errorf("sign wal entry: %w", err)
+			}
+		}
+
+		stmt := fmt.Sprintf(`INSERT INTO memory_wal (
+			seq_id, memory_id, operation, timestamp, origin_trace_id, origin_span_id,
+			principal, source_uri, document_version, trust_level,
+			content_sha256, prev_content_sha256, content_preview, content_full,
+			prev_wal_hash, wal_hash, signature
+		) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);`,
+			sqlite.Int64(nextSeq),
+			sqlite.Text(in.MemoryID),
+			sqlite.Text(string(in.Operation)),
+			sqlite.Text(tsStr),
+			sqlite.Text(in.OriginTraceID),
+			sqlite.Text(in.OriginSpanID),
+			sqlite.Text(in.Principal),
+			sqlite.Text(in.SourceURI),
+			sqlite.Text(in.DocumentVersion),
+			sqlite.Text(string(in.TrustLevel)),
+			sqlite.Text(contentSHA),
+			sqlite.Text(prevContentSHA),
+			sqlite.Text(preview),
+			sqlite.Text(in.Content),
+			sqlite.Text(prevWALHash),
+			sqlite.Text(walHash),
+			sqlite.Text(sig),
+		)
+		if err := w.db.Exec(stmt); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "database is locked") {
+				lastErr = err
+				time.Sleep(time.Duration(15*(attempt+1)) * time.Millisecond)
+				continue
+			}
+			return schema.MemoryWALRecord{}, err
+		}
+
+		return schema.MemoryWALRecord{
+			SeqID:             nextSeq,
+			MemoryID:          in.MemoryID,
+			Operation:         in.Operation,
+			Timestamp:         in.Timestamp,
+			OriginTraceID:     in.OriginTraceID,
+			OriginSpanID:      in.OriginSpanID,
+			Principal:         in.Principal,
+			SourceURI:         in.SourceURI,
+			DocumentVersion:   in.DocumentVersion,
+			TrustLevel:        in.TrustLevel,
+			ContentSHA256:     contentSHA,
+			PrevContentSHA256: prevContentSHA,
+			ContentPreview:    preview,
+			ContentFull:       in.Content,
+			PrevWALHash:       prevWALHash,
+			WALHash:           walHash,
+			Signature:         sig,
+		}, nil
+	}
+	return schema.MemoryWALRecord{}, fmt.Errorf("memory_wal append failed after retries: %w", lastErr)
 }
 
 // GetHistory returns all chronological WAL mutations for memoryID (oldest first).

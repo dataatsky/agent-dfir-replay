@@ -172,10 +172,13 @@ type S3Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string // Optional AWS_SESSION_TOKEN for IAM/STS temporary credentials
+	MaxRetries      int    // Retries on HTTP 429/5xx/network errors (default 3)
+	RetryBaseDelay  time.Duration
 	Client          *http.Client
 }
 
-// S3HTTPBackend implements ObjectBackend over HTTP/HTTPS with pure-Go AWS Signature Version 4 signing.
+// S3HTTPBackend implements ObjectBackend over HTTP/HTTPS with pure-Go AWS Signature Version 4 signing
+// and automatic exponential backoff retries on transient S3 429/5xx errors.
 type S3HTTPBackend struct {
 	cfg S3Config
 }
@@ -191,9 +194,47 @@ func NewS3HTTPBackend(cfg S3Config) (*S3HTTPBackend, error) {
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 30 * time.Second}
 	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = 3
+	}
+	if cfg.RetryBaseDelay <= 0 {
+		cfg.RetryBaseDelay = 200 * time.Millisecond
+	}
 	cfg.Endpoint = strings.TrimRight(cfg.Endpoint, "/")
 	cfg.Prefix = strings.Trim(cfg.Prefix, "/")
 	return &S3HTTPBackend{cfg: cfg}, nil
+}
+
+func (s *S3HTTPBackend) doWithRetry(ctx context.Context, build func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt <= s.cfg.MaxRetries; attempt++ {
+		req, err := build()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := s.cfg.Client.Do(req)
+		if err == nil {
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				return resp, nil
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("s3 transient http %d", resp.StatusCode)
+		} else {
+			lastErr = err
+		}
+		if attempt < s.cfg.MaxRetries {
+			delay := s.cfg.RetryBaseDelay << attempt
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return nil, lastErr
 }
 
 func (s *S3HTTPBackend) objectKey(key string) string {
@@ -204,40 +245,42 @@ func (s *S3HTTPBackend) objectKey(key string) string {
 	return s.cfg.Prefix + "/" + clean
 }
 
-// PutObject uploads data to S3 via signed HTTP PUT.
+// PutObject uploads data to S3 via signed HTTP PUT with automatic retry on 429/5xx.
 func (s *S3HTTPBackend) PutObject(ctx context.Context, key string, data []byte) error {
 	fullKey := s.objectKey(key)
 	targetURL := fmt.Sprintf("%s/%s/%s", s.cfg.Endpoint, s.cfg.Bucket, escapeS3Path(fullKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	s.signRequest(req, data, time.Now().UTC())
-
-	resp, err := s.cfg.Client.Do(req)
+	resp, err := s.doWithRetry(ctx, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, bytes.NewReader(data))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		s.signRequest(req, data, time.Now().UTC())
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("s3 put %s failed (%d): %s", fullKey, resp.StatusCode, string(body))
 	}
 	return nil
 }
 
-// GetObject downloads an object from S3 via signed HTTP GET.
+// GetObject downloads an object from S3 via signed HTTP GET with automatic retry on 429/5xx.
 func (s *S3HTTPBackend) GetObject(ctx context.Context, key string) ([]byte, error) {
 	fullKey := s.objectKey(key)
 	targetURL := fmt.Sprintf("%s/%s/%s", s.cfg.Endpoint, s.cfg.Bucket, escapeS3Path(fullKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	s.signRequest(req, nil, time.Now().UTC())
-
-	resp, err := s.cfg.Client.Do(req)
+	resp, err := s.doWithRetry(ctx, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		s.signRequest(req, nil, time.Now().UTC())
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -252,17 +295,18 @@ func (s *S3HTTPBackend) GetObject(ctx context.Context, key string) ([]byte, erro
 	return io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes))
 }
 
-// StatObject checks S3 object existence via signed HTTP HEAD.
+// StatObject checks S3 object existence via signed HTTP HEAD with automatic retry on 429/5xx.
 func (s *S3HTTPBackend) StatObject(ctx context.Context, key string) (bool, error) {
 	fullKey := s.objectKey(key)
 	targetURL := fmt.Sprintf("%s/%s/%s", s.cfg.Endpoint, s.cfg.Bucket, escapeS3Path(fullKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
-	if err != nil {
-		return false, err
-	}
-	s.signRequest(req, nil, time.Now().UTC())
-
-	resp, err := s.cfg.Client.Do(req)
+	resp, err := s.doWithRetry(ctx, func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		s.signRequest(req, nil, time.Now().UTC())
+		return req, nil
+	})
 	if err != nil {
 		return false, err
 	}
@@ -296,13 +340,14 @@ func (s *S3HTTPBackend) ListKeys(ctx context.Context, prefix string) ([]string, 
 		}
 		targetURL := fmt.Sprintf("%s/%s?%s", s.cfg.Endpoint, s.cfg.Bucket, q.Encode())
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		s.signRequest(req, nil, time.Now().UTC())
-
-		resp, err := s.cfg.Client.Do(req)
+		resp, err := s.doWithRetry(ctx, func() (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			s.signRequest(req, nil, time.Now().UTC())
+			return req, nil
+		})
 		if err != nil {
 			return nil, err
 		}
