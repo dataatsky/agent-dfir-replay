@@ -86,6 +86,8 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		err = a.runWALDiff(subArgs, stdout)
 	case "ingest":
 		err = a.runIngest(subArgs, stdout)
+	case "ingest-snapshot":
+		err = a.runIngestSnapshot(subArgs, stdout)
 	case "keygen":
 		err = a.runKeygen(subArgs, stdout)
 	case "verify":
@@ -448,6 +450,55 @@ func (a *App) runIngest(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func (a *App) runIngestSnapshot(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ingest-snapshot", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
+	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
+	normArgs := ReorderFlagsFirst(args, map[string]bool{})
+	if err := fs.Parse(normArgs); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: dfir-replay ingest-snapshot <snapshot.json> [--store .forensic]")
+	}
+	inPath := fs.Arg(0)
+
+	const maxSnapBytes = 64 << 20
+	f, err := os.Open(inPath)
+	if err != nil {
+		return fmt.Errorf("open snapshot file %s: %w", inPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxSnapBytes+1))
+	if err != nil {
+		return fmt.Errorf("read snapshot file %s: %w", inPath, err)
+	}
+	if len(raw) > maxSnapBytes {
+		return fmt.Errorf("snapshot file %s exceeds %d byte safety limit", inPath, maxSnapBytes)
+	}
+
+	var snap schema.ContextSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return fmt.Errorf("decode context snapshot %s: %w", inPath, err)
+	}
+
+	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
+	if err != nil {
+		return err
+	}
+	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	if err != nil {
+		return err
+	}
+	ref, err := fsStore.CAS.PutSnapshot(snap)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Ingested & signed CAS snapshot %s into %s\n", ref, *storeDir)
+	return nil
+}
+
 func (a *App) runKeygen(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	keyDir := fs.String("out-dir", filepath.Join(defaultStoreDir, "keys"), "Directory to write Ed25519 collector keypair")
@@ -667,6 +718,7 @@ Usage:
   dfir-replay export-report <trace_id> [--drop-chunk <id>] [--trials 30] [--out report.md] [--store .forensic]
   dfir-replay wal-diff [<memory_id> | --all] [--store .forensic] [--format text|json]
   dfir-replay ingest <otlp-or-spans.json> [--store .forensic]
+  dfir-replay ingest-snapshot <snapshot.json> [--store .forensic]
   dfir-replay keygen [--out-dir .forensic/keys]
   dfir-replay verify [--store .forensic] [--report report.md]
   dfir-replay scenario [--store .forensic] [--mode poisoning|laundering|indirect-injection|negative-control]
