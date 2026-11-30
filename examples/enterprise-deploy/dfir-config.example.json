@@ -1,0 +1,32 @@
+{
+  "store_dir": "/var/lib/dfir/evidence",
+  "s3": {
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1",
+    "bucket": "acme-ai-dfir-cas-immutable",
+    "prefix": "prod/agents"
+  },
+  "custody": {
+    "encryption_key_file": "/run/secrets/dfir-aes256.key",
+    "signing_key_env_var": "DFIR_SIGNING_PRIVATE_KEY",
+    "pinned_public_key_file": "/etc/dfir/collector.ed25519.pub",
+    "tracestate_hmac_secret_env": "DFIR_TRACESTATE_SECRET",
+    "require_encrypted_cas": true
+  },
+  "policy": {
+    "internal_email_domains": [
+      "acme.com",
+      "acme.internal",
+      "corp.internal"
+    ],
+    "internal_host_suffixes": [
+      "acme.internal",
+      "corp.internal"
+    ]
+  },
+  "retention": {
+    "cas_ttl_days": 365,
+    "wal_retention_days": 730,
+    "require_signed_spans": true
+  }
+}

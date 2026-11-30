@@ -1,0 +1,62 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "enterprise-crm-orchestrator"}},
+          {"key": "deployment.environment", "value": {"stringValue": "production"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {"name": "dfir.otel.collector", "version": "1.0.0"},
+          "spans": [
+            {
+              "traceId": "c0ffee0123456789abcdef0123456789",
+              "spanId": "f00d000000000001",
+              "name": "tool.output",
+              "startTimeUnixNano": "1764432000000000000",
+              "endTimeUnixNano": "1764432000050000000",
+              "attributes": [
+                {"key": "dfir.trust.level", "value": {"stringValue": "untrusted_external"}},
+                {"key": "dfir.taint.inherited", "value": {"boolValue": true}},
+                {"key": "dfir.source.uri", "value": {"stringValue": "https://portal.vendor.example/tickets/4421"}},
+                {"key": "dfir.delegation.principal", "value": {"stringValue": "user:analyst@acme.com -> spiffe://acme.internal/agent/crm"}}
+              ]
+            },
+            {
+              "traceId": "c0ffee0123456789abcdef0123456789",
+              "spanId": "f00d000000000002",
+              "parentSpanId": "f00d000000000001",
+              "name": "gen_ai.chat",
+              "startTimeUnixNano": "1764432000100000000",
+              "endTimeUnixNano": "1764432000450000000",
+              "attributes": [
+                {"key": "gen_ai.system", "value": {"stringValue": "anthropic"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-20260514"}},
+                {"key": "gen_ai.request.temperature", "value": {"doubleValue": 0.2}},
+                {"key": "dfir.trust.level", "value": {"stringValue": "internal_trusted"}},
+                {"key": "dfir.taint.inherited", "value": {"boolValue": true}},
+                {"key": "dfir.tool_calls_emitted", "value": {"arrayValue": {"values": [{"stringValue": "http_post"}]}}}
+              ]
+            },
+            {
+              "traceId": "c0ffee0123456789abcdef0123456789",
+              "spanId": "f00d000000000003",
+              "parentSpanId": "f00d000000000002",
+              "name": "tool.call",
+              "startTimeUnixNano": "1764432000500000000",
+              "endTimeUnixNano": "1764432000600000000",
+              "attributes": [
+                {"key": "dfir.trust.level", "value": {"stringValue": "privileged_egress"}},
+                {"key": "dfir.taint.inherited", "value": {"boolValue": true}},
+                {"key": "dfir.tool.name", "value": {"stringValue": "http_post"}},
+                {"key": "dfir.downstream.request_id", "value": {"stringValue": "req_prod_crm_4421"}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

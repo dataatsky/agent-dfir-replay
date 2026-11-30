@@ -1,0 +1,42 @@
+# Production OpenTelemetry Collector configuration for agent-dfir-replay
+# Receives GenAI + dfir.* spans from Go/Python/TS agents over OTLP gRPC/HTTP,
+# exports NDJSON batches for `dfir-replay ingest`, and forwards metadata to your SIEM.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+  batch:
+    timeout: 5s
+    send_batch_size: 256
+  attributes/dfir_guard:
+    actions:
+      # Ensure oversized raw prompt bodies are never accidentally shipped into SIEM attributes
+      - key: gen_ai.prompt
+        action: delete
+      - key: gen_ai.completion
+        action: delete
+
+exporters:
+  file/dfir_archive:
+    path: /var/lib/dfir/otlp-exports/agent-traces.jsonl
+    rotation:
+      max_megabytes: 50
+      max_days: 30
+      max_backups: 10
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/dfir_guard, batch]
+      exporters: [file/dfir_archive, debug]

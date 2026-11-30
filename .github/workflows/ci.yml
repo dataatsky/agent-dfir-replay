@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Build, Vet & Forensic Test Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Install SQLite CLI
+        run: sudo apt-get update && sudo apt-get install -y sqlite3
+
+      - name: Go Vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run Forensic Test Suite
+        run: CGO_ENABLED=0 go test -v ./...
+
+      - name: End-to-End CLI Smoke Verification
+        run: make demo

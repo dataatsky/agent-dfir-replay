@@ -1,0 +1,47 @@
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: dfiradmin
+      MINIO_ROOT_PASSWORD: dfirpassword123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 2;
+      mc alias set local http://minio:9000 dfiradmin dfirpassword123;
+      mc mb --ignore-existing local/dfir-cas-immutable;
+      exit 0;
+      "
+
+  dfir-replay:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      - minio-init
+    environment:
+      DFIR_S3_ENDPOINT: http://minio:9000
+      DFIR_S3_BUCKET: dfir-cas-immutable
+      DFIR_S3_REGION: us-east-1
+      DFIR_S3_PREFIX: prod/cas
+      AWS_ACCESS_KEY_ID: dfiradmin
+      AWS_SECRET_ACCESS_KEY: dfirpassword123
+      # Generate a real 64-hex key with `dfir-replay keygen` in production
+      DFIR_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    volumes:
+      - dfir_evidence:/work/.forensic
+    command: ["scenario", "--store", "/work/.forensic", "--mode", "poisoning"]
+
+volumes:
+  minio_data:
+  dfir_evidence:

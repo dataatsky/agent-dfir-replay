@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dfir-replay-custody-audit
+  namespace: ai-security
+spec:
+  schedule: "0 * * * *" # Hourly chain-of-custody verification
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: dfir-auditor # IRSA / Workload Identity with read-only S3 CAS access
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            readOnlyRootFilesystem: true
+          containers:
+            - name: dfir-verify
+              image: ghcr.io/acme/agent-dfir-replay:latest
+              args:
+                - "--config"
+                - "/etc/dfir/config.json"
+                - "verify"
+                - "--store"
+                - "/var/lib/dfir/evidence"
+                - "--encryption-key-file"
+                - "/run/secrets/dfir-aes256.key"
+                - "--public-key"
+                - "/etc/dfir/collector.ed25519.pub"
+              env:
+                - name: DFIR_S3_ENDPOINT
+                  value: "https://s3.us-east-1.amazonaws.com"
+                - name: DFIR_S3_BUCKET
+                  value: "acme-ai-dfir-cas-immutable"
+                - name: DFIR_S3_REGION
+                  value: "us-east-1"
+              volumeMounts:
+                - name: evidence-pvc
+                  mountPath: /var/lib/dfir/evidence
+                  readOnly: true
+                - name: dfir-config
+                  mountPath: /etc/dfir
+                  readOnly: true
+                - name: dfir-aes-secret
+                  mountPath: /run/secrets
+                  readOnly: true
+          volumes:
+            - name: evidence-pvc
+              persistentVolumeClaim:
+                claimName: dfir-evidence-pvc
+            - name: dfir-config
+              configMap:
+                name: dfir-replay-config
+            - name: dfir-aes-secret
+              secret:
+                secretName: dfir-cas-kek

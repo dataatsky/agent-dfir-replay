@@ -1,0 +1,8 @@
+# Forensic runtime artifacts & compiled binaries
+.forensic/
+bin/
+incident_report.md
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
