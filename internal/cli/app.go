@@ -92,6 +92,18 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		err = a.runKeygen(subArgs, stdout)
 	case "verify":
 		err = a.runVerify(subArgs, stdout)
+	case "serve":
+		err = a.runServe(ctx, subArgs, stdout)
+	case "proxy":
+		err = a.runProxy(ctx, subArgs, stdout)
+	case "ui":
+		err = a.runUI(ctx, subArgs, stdout)
+	case "export-siem":
+		err = a.runExportSIEM(ctx, subArgs, stdout)
+	case "eval":
+		err = a.runEval(ctx, subArgs, stdout)
+	case "version", "--version":
+		err = a.runVersion(stdout)
 	default:
 		if handler, ok := a.ExtraCommands[subcmd]; ok {
 			err = handler(ctx, subArgs, stdout, stderr)
@@ -671,16 +683,7 @@ func resolvePublicKey(spec string) (string, error) {
 }
 
 func resolveAdapter(name string) (engine.ModelAdapter, error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "mock", "":
-		return engine.NewMockAdapter(), nil
-	case "openai":
-		return engine.NewOpenAIAdapter("", ""), nil
-	case "anthropic":
-		return engine.NewAnthropicAdapter("", ""), nil
-	default:
-		return nil, fmt.Errorf("unsupported replay adapter %q (expected mock, openai, or anthropic)", name)
-	}
+	return engine.NewModelAdapter(name)
 }
 
 // ReorderFlagsFirst places flag tokens ahead of positional arguments so Go's flag.FlagSet
@@ -714,8 +717,13 @@ func printUsage(w io.Writer) {
 
 Usage:
   dfir-replay trace <trace_id> [--store .forensic] [--format text|json|markdown]
-  dfir-replay ablate <span_id> [--drop-chunk <id1,id2> | --sweep] [--trials 20] [--dry-run] [--target-tool <name>] [--arg-regex <k=re>]
+  dfir-replay ablate <span_id> [--drop-chunk <id1,id2> | --sweep] [--adapter mock|openai|anthropic|gemini|azure|bedrock|ollama] [--trials 20]
   dfir-replay export-report <trace_id> [--drop-chunk <id>] [--trials 30] [--out report.md] [--store .forensic]
+  dfir-replay export-siem <trace_id> [--format ocsf|cef|sarif] [--out file] [--webhook <url>] [--store .forensic]
+  dfir-replay eval <eval-suite.json> [--store .forensic] [--format text|json|sarif] [--out eval.sarif]
+  dfir-replay serve [--listen 127.0.0.1:4318] [--auth-token <token>] [--store .forensic]
+  dfir-replay proxy --upstream <url> [--listen 127.0.0.1:8090] [--mode auto|llm|mcp] [--store .forensic]
+  dfir-replay ui [--listen 127.0.0.1:8080] [--store .forensic]
   dfir-replay wal-diff [<memory_id> | --all] [--store .forensic] [--format text|json]
   dfir-replay ingest <otlp-or-spans.json> [--store .forensic]
   dfir-replay ingest-snapshot <snapshot.json> [--store .forensic]
@@ -723,5 +731,6 @@ Usage:
   dfir-replay verify [--store .forensic] [--report report.md]
   dfir-replay scenario [--store .forensic] [--mode poisoning|laundering|indirect-injection|negative-control]
   dfir-replay tutorial [--module all|1|2|3|4|5] [--auto]
+  dfir-replay version
 `)
 }

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-dfir"
+version = "0.2.0"
+description = "Zero-dependency OpenTelemetry DFIR & Counterfactual Ablation SDK for Python AI agents (LangGraph, LangChain, CrewAI, OpenAI Agents)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "AgentDFIR Contributors" }]
+keywords = ["dfir", "ai-security", "opentelemetry", "langgraph", "mcp", "multi-agent"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agent_dfir*"]

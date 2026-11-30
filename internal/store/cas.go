@@ -36,6 +36,7 @@ var (
 type CASOptions struct {
 	Backend ObjectBackend
 	Cipher  *crypto.EnvelopeCipher
+	KMS     *crypto.KMSEnvelopeCipher
 	Signer  *crypto.Signer
 }
 
@@ -44,6 +45,7 @@ type CAS struct {
 	mu      sync.RWMutex
 	backend ObjectBackend
 	cipher  *crypto.EnvelopeCipher
+	kms     *crypto.KMSEnvelopeCipher
 	signer  *crypto.Signer
 }
 
@@ -64,6 +66,7 @@ func NewCASWithOptions(opts CASOptions) (*CAS, error) {
 	return &CAS{
 		backend: opts.Backend,
 		cipher:  opts.Cipher,
+		kms:     opts.KMS,
 		signer:  opts.Signer,
 	}, nil
 }
@@ -114,7 +117,7 @@ func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
 	sigKey := fmt.Sprintf("sha256/%s/%s.sig", digest[:2], digest)
 
 	uriPrefix := casURIPrefix
-	if c.cipher != nil {
+	if c.cipher != nil || c.kms != nil {
 		uriPrefix = casEncURIPrefix
 	}
 
@@ -127,7 +130,12 @@ func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
 	}
 
 	payloadToStore := plaintext
-	if c.cipher != nil {
+	if c.kms != nil {
+		payloadToStore, err = c.kms.Encrypt(ctx, plaintext, digest)
+		if err != nil {
+			return "", fmt.Errorf("kms encrypt cas snapshot: %w", err)
+		}
+	} else if c.cipher != nil {
 		payloadToStore, err = c.cipher.Encrypt(plaintext, digest)
 		if err != nil {
 			return "", fmt.Errorf("encrypt cas snapshot: %w", err)
@@ -204,7 +212,15 @@ func (c *CAS) readAndVerifyLocked(ctx context.Context, objKey, sigKey, expectedD
 	}
 
 	plaintext := storedBytes
-	if crypto.IsEncryptedEnvelope(storedBytes) {
+	if crypto.IsKMSEnvelope(storedBytes) {
+		if c.kms == nil {
+			return nil, fmt.Errorf("%w: snapshot %s is KMS-encrypted; configure KMS provider", ErrTamperedCASBlob, expectedDigest)
+		}
+		plaintext, err = c.kms.Decrypt(ctx, storedBytes, expectedDigest)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
+		}
+	} else if crypto.IsEncryptedEnvelope(storedBytes) {
 		if c.cipher == nil {
 			return nil, fmt.Errorf("%w: snapshot %s is AES-256-GCM encrypted; provide DFIR_ENCRYPTION_KEY", ErrTamperedCASBlob, expectedDigest)
 		}
