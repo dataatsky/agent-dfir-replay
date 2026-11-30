@@ -84,7 +84,7 @@ func (f *FSObjectBackend) PutObject(_ context.Context, key string, data []byte) 
 		_ = os.Remove(tmpName)
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o440)
+	_ = os.Chmod(tmpName, 0o400)
 	if err := os.Rename(tmpName, dest); err != nil {
 		_ = os.Remove(tmpName)
 		return err

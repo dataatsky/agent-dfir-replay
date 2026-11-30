@@ -258,27 +258,39 @@ func LoadOrCreateSigner(keyDir string) (*Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Atomically create private key with O_CREATE|O_EXCL so concurrent store.Open calls never clobber keys.
-	f, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Write full key to a 0600 temp file and publish via POSIX os.Link (atomic & EEXIST-safe)
+	// so concurrent store.Open callers never observe a partially-written 0-byte key file.
+	tmp, err := os.CreateTemp(keyDir, ".tmp-ed25519-*")
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			// Another process/goroutine won the race; read the canonical key it created.
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	_ = os.Chmod(tmpPath, 0o600)
+	_, writeErr := tmp.WriteString(hex.EncodeToString(signer.priv) + "\n")
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmpPath)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		if syncErr != nil {
+			return nil, syncErr
+		}
+		return nil, closeErr
+	}
+
+	linkErr := os.Link(tmpPath, privPath)
+	_ = os.Remove(tmpPath)
+	if linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
 			privHex, readErr := os.ReadFile(privPath)
 			if readErr != nil {
 				return nil, readErr
 			}
 			return LoadSignerFromPrivateHex(string(privHex))
 		}
-		return nil, err
-	}
-	_, writeErr := f.WriteString(hex.EncodeToString(signer.priv) + "\n")
-	closeErr := f.Close()
-	if writeErr != nil {
-		_ = os.Remove(privPath)
-		return nil, writeErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
+		return nil, linkErr
 	}
 	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o600); err != nil {
 		return nil, err
