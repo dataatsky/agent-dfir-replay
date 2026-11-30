@@ -87,6 +87,13 @@ END;
 	if err := db.Exec(ddl); err != nil {
 		return nil, fmt.Errorf("init otel_spans schema: %w", err)
 	}
+	// Idempotent migrations for stores created before span_hash / signature columns were added.
+	if err := db.EnsureColumn("otel_spans", "span_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, fmt.Errorf("migrate otel_spans.span_hash: %w", err)
+	}
+	if err := db.EnsureColumn("otel_spans", "signature", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return nil, fmt.Errorf("migrate otel_spans.signature: %w", err)
+	}
 	return &TraceDB{db: db, signer: signer}, nil
 }
 

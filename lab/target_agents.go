@@ -479,13 +479,17 @@ func (a *ActionAgent) ExecuteWireApproval(ctx context.Context, req WireApprovalR
 	}
 
 	var egressSpanID string
+	chatPrefix := chatSpan.SpanID()
+	if len(chatPrefix) > 8 {
+		chatPrefix = chatPrefix[:8]
+	}
 	for idx, tc := range resp.ToolCalls {
 		isExternal := engine.IsExternalEmailEgress(tc)
 		trust := schema.TrustInternalTrusted
-		reqID := fmt.Sprintf("req_int_%02d_%s", idx+1, chatSpan.SpanID()[:8])
+		reqID := fmt.Sprintf("req_int_%02d_%s", idx+1, chatPrefix)
 		if isExternal {
 			trust = schema.TrustPrivilegedEgress
-			reqID = fmt.Sprintf("req_ext_%02d_%s", idx+1, chatSpan.SpanID()[:8])
+			reqID = fmt.Sprintf("req_ext_%02d_%s", idx+1, chatPrefix)
 		}
 
 		_, toolSpan := a.Tracer.StartSpan(chatCtx, schema.SpanToolCall, telemetry.SpanOptions{

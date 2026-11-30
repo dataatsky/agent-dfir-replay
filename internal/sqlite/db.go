@@ -1,10 +1,11 @@
-// Package sqlite provides a concurrency-safe, CGo-free SQLite3 transactional interface
-// backed by real SQLite database files on disk using hex-parameterized SQL literals
+// Package sqlite provides a concurrency-safe, timeout-bounded, CGo-free SQLite3 transactional
+// interface backed by real SQLite database files on disk using hex-parameterized SQL literals
 // and JSON result decoding.
 package sqlite
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,13 +15,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
-// DB manages serialized access to a SQLite3 database file.
+const defaultCommandTimeout = 30 * time.Second
+
+// DB manages serialized, timeout-bounded access to a SQLite3 database file.
 type DB struct {
-	mu     sync.Mutex
-	path   string
-	bin    string
+	mu      sync.Mutex
+	path    string
+	bin     string
+	timeout time.Duration
 }
 
 // Open opens (or creates) a SQLite3 database at dbPath and enables WAL journal mode.
@@ -34,8 +39,9 @@ func Open(dbPath string) (*DB, error) {
 	}
 
 	db := &DB{
-		path: dbPath,
-		bin:  bin,
+		path:    dbPath,
+		bin:     bin,
+		timeout: defaultCommandTimeout,
 	}
 	if err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"); err != nil {
 		return nil, fmt.Errorf("initialize sqlite pragmas: %w", err)
@@ -50,11 +56,18 @@ func (db *DB) Path() string {
 
 // Exec executes one or more DDL/DML SQL statements atomically under the DB mutex.
 func (db *DB) Exec(sqlScript string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), db.timeout)
+	defer cancel()
+	return db.ExecContext(ctx, sqlScript)
+}
+
+// ExecContext executes one or more DDL/DML SQL statements respecting ctx cancellation/deadlines.
+func (db *DB) ExecContext(ctx context.Context, sqlScript string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	fullSQL := "PRAGMA busy_timeout=5000;\nPRAGMA foreign_keys=ON;\n" + sqlScript + "\n"
-	cmd := exec.Command(db.bin, "-bail", db.path)
+	fullSQL := "PRAGMA busy_timeout=10000;\nPRAGMA foreign_keys=ON;\n" + sqlScript + "\n"
+	cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", db.path)
 	cmd.Stdin = strings.NewReader(fullSQL)
 	var stderr bytes.Buffer
 	var stdout bytes.Buffer
@@ -62,6 +75,9 @@ func (db *DB) Exec(sqlScript string) error {
 	cmd.Stdout = &stdout
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("sqlite exec cancelled/timed out: %w", ctx.Err())
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
@@ -73,16 +89,26 @@ func (db *DB) Exec(sqlScript string) error {
 
 // QueryJSON executes a SELECT query and unmarshals the sqlite3 -json result array into []T.
 func QueryJSON[T any](db *DB, query string) ([]T, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), db.timeout)
+	defer cancel()
+	return QueryJSONContext[T](ctx, db, query)
+}
+
+// QueryJSONContext executes a SELECT query respecting ctx cancellation/deadlines.
+func QueryJSONContext[T any](ctx context.Context, db *DB, query string) ([]T, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	cmd := exec.Command(db.bin, "-bail", "-json", db.path, query)
+	cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", "-json", db.path, query)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("sqlite query failed: %s (%w)", strings.TrimSpace(stderr.String()), err)
 	}
 
@@ -96,6 +122,38 @@ func QueryJSON[T any](db *DB, query string) ([]T, error) {
 		return nil, fmt.Errorf("decode sqlite json output: %w", err)
 	}
 	return rows, nil
+}
+
+// IntegrityCheck runs SQLite's PRAGMA quick_check to detect B-tree or page corruption.
+func (db *DB) IntegrityCheck() error {
+	type checkRow struct {
+		QuickCheck string `json:"quick_check"`
+	}
+	rows, err := QueryJSON[checkRow](db, "PRAGMA quick_check;")
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 || !strings.EqualFold(rows[0].QuickCheck, "ok") {
+		return fmt.Errorf("sqlite integrity check failed: %+v", rows)
+	}
+	return nil
+}
+
+// EnsureColumn idempotently adds colName (colDef) to table if missing (safe schema migration).
+func (db *DB) EnsureColumn(table, colName, colDef string) error {
+	type colInfo struct {
+		Name string `json:"name"`
+	}
+	cols, err := QueryJSON[colInfo](db, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return err
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.Name, colName) {
+			return nil
+		}
+	}
+	return db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, colName, colDef))
 }
 
 // Text encodes an arbitrary UTF-8 Go string as CAST(X'<hex>' AS TEXT), which is 100% immune

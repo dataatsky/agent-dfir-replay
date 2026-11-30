@@ -95,6 +95,7 @@ func (e *EnvelopeCipher) KeyID() string {
 // Encrypt encrypts plaintext with a fresh random 256-bit DEK and binds plaintextSHA256 as GCM AAD.
 func (e *EnvelopeCipher) Encrypt(plaintext []byte, plaintextSHA256 string) ([]byte, error) {
 	dek := make([]byte, 32)
+	defer clear(dek) // Zeroize ephemeral DEK from heap memory after wrapping
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
 		return nil, fmt.Errorf("generate dek: %w", err)
 	}
@@ -175,6 +176,7 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	if err != nil {
 		return nil, fmt.Errorf("%w: unwrap dek failed (%v)", ErrDecryptionFailed, err)
 	}
+	defer clear(dek) // Zeroize unwrapped DEK from heap memory after decryption
 
 	dataGCM, err := newGCM(dek)
 	if err != nil {
@@ -256,8 +258,27 @@ func LoadOrCreateSigner(keyDir string) (*Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(privPath, []byte(hex.EncodeToString(signer.priv)+"\n"), 0o600); err != nil {
+	// Atomically create private key with O_CREATE|O_EXCL so concurrent store.Open calls never clobber keys.
+	f, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Another process/goroutine won the race; read the canonical key it created.
+			privHex, readErr := os.ReadFile(privPath)
+			if readErr != nil {
+				return nil, readErr
+			}
+			return LoadSignerFromPrivateHex(string(privHex))
+		}
 		return nil, err
+	}
+	_, writeErr := f.WriteString(hex.EncodeToString(signer.priv) + "\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(privPath)
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(signer.pub)+"\n"), 0o644); err != nil {
 		return nil, err

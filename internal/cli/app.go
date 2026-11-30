@@ -344,7 +344,7 @@ func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writ
 	}
 
 	if *outPath != "" {
-		if err := os.WriteFile(*outPath, []byte(signedMD), 0o644); err != nil {
+		if err := atomicWriteFile(*outPath, []byte(signedMD), 0o644); err != nil {
 			return fmt.Errorf("write report %s: %w", *outPath, err)
 		}
 		fmt.Fprintf(stdout, "Wrote Ed25519-signed Forensic Incident Reconstruction Report to %s\n", *outPath)
@@ -505,6 +505,9 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 		return err
 	}
 
+	if err := fsStore.DB.IntegrityCheck(); err != nil {
+		return err
+	}
 	casCount, err := fsStore.CAS.VerifyAll()
 	if err != nil {
 		return err
@@ -520,8 +523,9 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 	headSeq, headHash, _ := fsStore.WAL.HeadCheckpoint()
 
 	fmt.Fprintf(stdout, "Forensic Store Chain-of-Custody Verified (%s):\n", *storeDir)
+	fmt.Fprintf(stdout, "  - SQLite DB Integrity    : PRAGMA quick_check OK\n")
 	if fsStore.Signer != nil {
-		fmt.Fprintf(stdout, "  - Ed25519 Signer Key ID  : %s (%s)\n", fsStore.Signer.KeyID(), fsStore.Signer.PublicKeyHex()[:16]+"...")
+		fmt.Fprintf(stdout, "  - Ed25519 Signer Key ID  : %s (%s...)\n", fsStore.Signer.KeyID(), safePrefix(fsStore.Signer.PublicKeyHex(), 16))
 	}
 	if fsStore.Cipher != nil {
 		fmt.Fprintf(stdout, "  - AES-256-GCM Cipher     : %s (Authenticated Decryption OK)\n", fsStore.Cipher.KeyID())
@@ -529,7 +533,7 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "  - CAS Snapshots Verified : %d immutable blobs (SHA-256 & Ed25519 OK)\n", casCount)
 	fmt.Fprintf(stdout, "  - OTel Spans Verified    : %d append-only spans (SHA-256 & Ed25519 OK)\n", spanCount)
 	fmt.Fprintf(stdout, "  - Memory WAL Chain       : %d append-only records (Hash Chain & Ed25519 OK, head seq=%d hash=%s...)\n",
-		walCount, headSeq, headHash[:16])
+		walCount, headSeq, safePrefix(headHash, 16))
 
 	if *reportPath != "" {
 		mdBytes, err := os.ReadFile(*reportPath)
@@ -545,7 +549,46 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(stdout, "  - Markdown Report Sig    : %s verified (signer=%s, sha256=%s...)\n",
-			*reportPath, manifest.SignerKeyID, manifest.ArtifactHash[:16])
+			*reportPath, manifest.SignerKeyID, safePrefix(manifest.ArtifactHash, 16))
+	}
+	return nil
+}
+
+func safePrefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func atomicWriteFile(dest string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-dfir-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(tmpPath, perm)
+	if err := os.Rename(tmpPath, dest); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	return nil
 }

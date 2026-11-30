@@ -90,8 +90,17 @@ func renderSpanTree(b *strings.Builder, spans []schema.Span, findings []schema.F
 		}
 	}
 
+	visited := make(map[string]bool, len(spans))
+	const maxTreeDepth = 64
+
 	var walk func(sp schema.Span, depth int)
 	walk = func(sp schema.Span, depth int) {
+		if visited[sp.SpanID] || depth > maxTreeDepth {
+			indent := strings.Repeat("  ", depth)
+			fmt.Fprintf(b, "%s└─ [cycle/depth guard: %s]\n", indent, sp.SpanID)
+			return
+		}
+		visited[sp.SpanID] = true
 		indent := strings.Repeat("  ", depth)
 		tainted, _ := sp.TaintInherited()
 		var markers []string
@@ -114,6 +123,12 @@ func renderSpanTree(b *strings.Builder, spans []schema.Span, findings []schema.F
 
 	for _, r := range roots {
 		walk(r, 1)
+	}
+	// Handle cyclic components where every span has an in-trace parent (no roots).
+	for _, sp := range spans {
+		if !visited[sp.SpanID] {
+			walk(sp, 1)
+		}
 	}
 }
 

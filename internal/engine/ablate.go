@@ -668,12 +668,21 @@ func HolmBonferroni(rawP []float64) []float64 {
 	return adj
 }
 
+const (
+	maxAblationTrials      = 10000
+	maxAblationConcurrency = 64
+)
+
 func (ae *AblationEngine) applyDefaults(cfg *AblationConfig) {
 	if cfg.Trials <= 0 {
 		cfg.Trials = 20
+	} else if cfg.Trials > maxAblationTrials {
+		cfg.Trials = maxAblationTrials
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 8
+	} else if cfg.Concurrency > maxAblationConcurrency {
+		cfg.Concurrency = maxAblationConcurrency
 	}
 	if cfg.BaseSeed == 0 {
 		cfg.BaseSeed = 20261129
@@ -788,6 +797,9 @@ func (ae *AblationEngine) runTrialArm(
 	if firstErr != nil {
 		return 0, nil, firstErr
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	return hits, records, nil
 }
 
@@ -812,7 +824,27 @@ func writeTrialWorkingPapers(dir, spanID, label string, records []schema.TrialAu
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 
-	if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".tmp-trials-*")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", err
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", "", err
 	}
 	return fullPath, digest, nil
