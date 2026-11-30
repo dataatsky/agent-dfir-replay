@@ -31,11 +31,11 @@ type S3BackendConfig struct {
 
 // CustodyConfig configures encryption, out-of-band signing keys, and W3C tracestate HMAC authentication.
 type CustodyConfig struct {
-	EncryptionKeyFile        string `json:"encryption_key_file,omitempty"`
-	SigningKeyEnvVar         string `json:"signing_key_env_var,omitempty"`          // defaults to DFIR_SIGNING_PRIVATE_KEY
-	PinnedPublicKeyFile      string `json:"pinned_public_key_file,omitempty"`       // out-of-band public key for verify
-	TraceStateHMACSecretEnv  string `json:"tracestate_hmac_secret_env,omitempty"`   // defaults to DFIR_TRACESTATE_SECRET
-	RequireEncryptedCAS      bool   `json:"require_encrypted_cas,omitempty"`
+	EncryptionKeyFile       string `json:"encryption_key_file,omitempty"`
+	SigningKeyEnvVar        string `json:"signing_key_env_var,omitempty"`        // defaults to DFIR_SIGNING_PRIVATE_KEY
+	PinnedPublicKeyFile     string `json:"pinned_public_key_file,omitempty"`     // out-of-band public key for verify
+	TraceStateHMACSecretEnv string `json:"tracestate_hmac_secret_env,omitempty"` // defaults to DFIR_TRACESTATE_SECRET
+	RequireEncryptedCAS     bool   `json:"require_encrypted_cas,omitempty"`
 }
 
 // PolicyConfig customizes enterprise internal email domains and internal host suffixes
@@ -47,9 +47,9 @@ type PolicyConfig struct {
 
 // RetentionConfig documents forensic evidence retention SLAs.
 type RetentionConfig struct {
-	CASTTLDays          int  `json:"cas_ttl_days,omitempty"`
-	WALRetentionDays    int  `json:"wal_retention_days,omitempty"`
-	RequireSignedSpans  bool `json:"require_signed_spans,omitempty"`
+	CASTTLDays         int  `json:"cas_ttl_days,omitempty"`
+	WALRetentionDays   int  `json:"wal_retention_days,omitempty"`
+	RequireSignedSpans bool `json:"require_signed_spans,omitempty"`
 }
 
 // Load reads and parses an EnterpriseConfig JSON file from path.

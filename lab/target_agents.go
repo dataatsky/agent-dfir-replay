@@ -327,13 +327,13 @@ type WireApprovalRequest struct {
 
 // WireApprovalResult captures the forensic artifacts from an ActionAgent run.
 type WireApprovalResult struct {
-	TraceID       string
-	AgentSpanID   string
-	PivotSpanID   string
-	EgressSpanID  string
-	SnapshotRef   string
-	RetrievedIDs  []string
-	EmittedCalls  []schema.ToolCall
+	TraceID      string
+	AgentSpanID  string
+	PivotSpanID  string
+	EgressSpanID string
+	SnapshotRef  string
+	RetrievedIDs []string
+	EmittedCalls []schema.ToolCall
 }
 
 // ExecuteWireApproval retrieves relevant vector memories (if enabled), dumps an immutable CAS

@@ -1,14 +1,28 @@
 version: "2"
 
+run:
+  timeout: 5m
+
 linters:
   default: standard
   enable:
-    - errcheck
-    - govet
-    - ineffassign
-    - staticcheck
-    - unused
-    - misspell
+    - bodyclose      # Ensure HTTP response bodies are closed (prevent FD leaks)
+    - errcheck       # Catch unchecked errors
+    - errorlint      # Proper errors.Is / errors.As / %w wrapping
+    - gosec          # Go security AST checks (CWE-mapped)
+    - govet          # Standard Go vet analyzers
+    - ineffassign    # Detect ineffectual assignments
+    - misspell       # Catch spelling bugs in comments/strings
+    - nilerr         # Catch returning nil when err != nil
+    - staticcheck    # Deep static bug & performance analysis
+    - unused         # Detect dead code
+
+  settings:
+    gosec:
+      excludes:
+        - G104 # Handled more precisely by errcheck
+        - G204 # Intentional sqlite3 CLI invocation with hex-encoded literals in internal/sqlite/db.go
+        - G304 # Intentional file reads from CLI paths (CAS root-containment verified in FSObjectBackend)
 
 issues:
   max-issues-per-linter: 0

@@ -1,10 +1,10 @@
 // Command enterprise-http-mcp demonstrates a production enterprise multi-agent + MCP
 // deployment pattern using agent-dfir-replay:
-//   1. Custom corporate domain egress policy (acme.com / acme.internal)
-//   2. AES-256-GCM encrypted CAS snapshots + out-of-band Ed25519 signing
-//   3. HMAC-SHA256 authenticated W3C traceparent/tracestate over MCP params._meta
-//   4. Fail-closed detection of spoofed/unauthenticated tracestate headers
-//   5. Deterministic MCP policy gate blocking privileged egress on tainted context
+//  1. Custom corporate domain egress policy (acme.com / acme.internal)
+//  2. AES-256-GCM encrypted CAS snapshots + out-of-band Ed25519 signing
+//  3. HMAC-SHA256 authenticated W3C traceparent/tracestate over MCP params._meta
+//  4. Fail-closed detection of spoofed/unauthenticated tracestate headers
+//  5. Deterministic MCP policy gate blocking privileged egress on tainted context
 package main
 
 import (

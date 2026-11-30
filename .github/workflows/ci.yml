@@ -2,13 +2,85 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
-    name: Build, Vet & Forensic Test Matrix
+  lint:
+    name: Format & Static Analysis (golangci-lint)
     runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Check gofmt formatting
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+
+  test-and-race:
+    name: Test Matrix & Data-Race Detector (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+
+      - name: Install SQLite CLI (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y sqlite3
+
+      - name: Go Vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run Test Suite with Race Detector & Coverage
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Verify Static Binary Build (CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o bin/dfir-replay ./cmd/dfir-replay
+          CGO_ENABLED=0 go build -trimpath -o bin/scenario-poisoning ./cmd/scenario-poisoning
+
+      - name: Upload Coverage Artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+
+  e2e-cli-and-examples:
+    name: E2E CLI, Interactive Tutorial & Polyglot Examples
+    runs-on: ubuntu-latest
+    needs: [lint]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,11 +93,33 @@ jobs:
       - name: Install SQLite CLI
         run: sudo apt-get update && sudo apt-get install -y sqlite3
 
-      - name: Go Vet
-        run: CGO_ENABLED=0 go vet ./...
-
-      - name: Run Forensic Test Suite
-        run: CGO_ENABLED=0 go test -v ./...
-
-      - name: End-to-End CLI Smoke Verification
+      - name: Build Binaries & Run Full Demo Pipeline
         run: make demo
+
+      - name: Run 5-Module Interactive Tutorial (--auto)
+        run: ./bin/dfir-replay tutorial --module all --auto
+
+      - name: Run Go Enterprise HTTP + MCP Example
+        run: CGO_ENABLED=0 go run ./examples/enterprise-http-mcp
+
+      - name: Run Polyglot Python/LangGraph OTLP Example
+        run: |
+          python3 examples/python-langgraph-otel/instrument_agent.py
+          ./bin/dfir-replay ingest .forensic-python/otlp_export.json --store .forensic-python
+          ./bin/dfir-replay trace beef1111222233334444555566667777 --store .forensic-python
+          ./bin/dfir-replay ablate aa11bb22cc330002 --drop-chunk issue_77 --target-tool http_post --trials 20 --store .forensic-python
+
+  docker-build:
+    name: Hardened Multi-Stage Container Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
+        run: docker build -t dfir-replay:ci .
+
+      - name: Verify Non-Root Container Execution
+        run: |
+          docker run --rm dfir-replay:ci --help
+          docker run --rm --entrypoint id dfir-replay:ci | grep -q "uid=10001"

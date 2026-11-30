@@ -515,7 +515,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 // OpenAIAdapter replays frozen ContextSnapshots against an OpenAI-compatible Chat Completions endpoint.
 type OpenAIAdapter struct {
-	APIKey string
+	APIKey  string
 	BaseURL string
 	Client  *http.Client
 	Retry   RetryPolicy

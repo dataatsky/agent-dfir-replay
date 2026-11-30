@@ -1,8 +1,8 @@
 // Package engine implements the two core forensic reconstruction algorithms:
-// 1. Backward Taint-Walk (taint_walker.go): Reconstructs multi-agent causal graphs,
-//    detects provenance-stripping handoffs, and pivots across time via the Memory WAL.
-// 2. Counterfactual Ablation (ablate.go): Statistically proves or refutes causation
-//    using concurrent LLM snapshot replays and exact Fisher's Exact Test.
+//  1. Backward Taint-Walk (taint_walker.go): Reconstructs multi-agent causal graphs,
+//     detects provenance-stripping handoffs, and pivots across time via the Memory WAL.
+//  2. Counterfactual Ablation (ablate.go): Statistically proves or refutes causation
+//     using concurrent LLM snapshot replays and exact Fisher's Exact Test.
 package engine
 
 import (

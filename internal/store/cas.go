@@ -1,8 +1,8 @@
 // Package store implements the forensic evidence persistence layer:
-// 1. Immutable Content-Addressed Store (CAS) with pluggable FS/S3 backends, optional AES-256-GCM
-//    envelope encryption, and Ed25519 chain-of-custody signatures
-// 2. SQLite OpenTelemetry Span Store (otel_spans)
-// 3. Append-Only Cryptographically Hash-Chained & Ed25519-Signed Memory Write-Ahead Log (memory_wal)
+//  1. Immutable Content-Addressed Store (CAS) with pluggable FS/S3 backends, optional AES-256-GCM
+//     envelope encryption, and Ed25519 chain-of-custody signatures
+//  2. SQLite OpenTelemetry Span Store (otel_spans)
+//  3. Append-Only Cryptographically Hash-Chained & Ed25519-Signed Memory Write-Ahead Log (memory_wal)
 package store
 
 import (

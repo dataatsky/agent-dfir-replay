@@ -210,13 +210,13 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 
 // SignatureManifest is a detached or embedded Ed25519 signature attesting to a forensic artifact.
 type SignatureManifest struct {
-	Schema        string    `json:"schema"`          // "dfir.sig.ed25519.v1"
-	ArtifactKind  string    `json:"artifact_kind"`   // "cas_snapshot", "wal_record", "markdown_report"
-	ArtifactHash  string    `json:"artifact_sha256"` // Hex SHA-256 of canonical payload
-	SignerKeyID   string    `json:"signer_key_id"`
-	PublicKeyHex  string    `json:"public_key_hex"`
-	SignedAt      time.Time `json:"signed_at"`
-	SignatureB64  string    `json:"signature_b64"`
+	Schema       string    `json:"schema"`          // "dfir.sig.ed25519.v1"
+	ArtifactKind string    `json:"artifact_kind"`   // "cas_snapshot", "wal_record", "markdown_report"
+	ArtifactHash string    `json:"artifact_sha256"` // Hex SHA-256 of canonical payload
+	SignerKeyID  string    `json:"signer_key_id"`
+	PublicKeyHex string    `json:"public_key_hex"`
+	SignedAt     time.Time `json:"signed_at"`
+	SignatureB64 string    `json:"signature_b64"`
 }
 
 // Signer signs and verifies forensic artifacts using Ed25519.

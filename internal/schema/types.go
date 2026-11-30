@@ -16,12 +16,12 @@ const (
 
 // Standard OpenTelemetry GenAI + Extended DFIR attribute keys.
 const (
-	AttrGenAISystem          = "gen_ai.system"
-	AttrGenAIRequestModel    = "gen_ai.request.model"
-	AttrGenAIRequestTemp     = "gen_ai.request.temperature"
-	AttrGenAIRequestTopP     = "gen_ai.request.top_p"
-	AttrGenAIRequestSeed     = "gen_ai.request.seed"
-	AttrGenAIReasoningTrace  = "gen_ai.response.reasoning_trace"
+	AttrGenAISystem         = "gen_ai.system"
+	AttrGenAIRequestModel   = "gen_ai.request.model"
+	AttrGenAIRequestTemp    = "gen_ai.request.temperature"
+	AttrGenAIRequestTopP    = "gen_ai.request.top_p"
+	AttrGenAIRequestSeed    = "gen_ai.request.seed"
+	AttrGenAIReasoningTrace = "gen_ai.response.reasoning_trace"
 
 	AttrDFIRSnapshotRef      = "dfir.context.snapshot_ref"
 	AttrDFIRTrustLevel       = "dfir.trust.level"
@@ -229,17 +229,17 @@ type MemoryWALRecord struct {
 
 // MemoryDiff represents a point-in-time state transition of a memory record.
 type MemoryDiff struct {
-	MemoryID        string     `json:"memory_id"`
-	SeqID           int64      `json:"seq_id"`
-	Operation       WALOperation `json:"operation"`
-	Timestamp       time.Time  `json:"timestamp"`
-	OriginTraceID   string     `json:"origin_trace_id"`
-	SourceURI       string     `json:"source_uri"`
-	TrustLevel      TrustLevel `json:"trust_level"`
-	BeforeContent   string     `json:"before_content"`
-	AfterContent    string     `json:"after_content"`
-	BeforeSHA256    string     `json:"before_sha256,omitempty"`
-	AfterSHA256     string     `json:"after_sha256"`
+	MemoryID      string       `json:"memory_id"`
+	SeqID         int64        `json:"seq_id"`
+	Operation     WALOperation `json:"operation"`
+	Timestamp     time.Time    `json:"timestamp"`
+	OriginTraceID string       `json:"origin_trace_id"`
+	SourceURI     string       `json:"source_uri"`
+	TrustLevel    TrustLevel   `json:"trust_level"`
+	BeforeContent string       `json:"before_content"`
+	AfterContent  string       `json:"after_content"`
+	BeforeSHA256  string       `json:"before_sha256,omitempty"`
+	AfterSHA256   string       `json:"after_sha256"`
 }
 
 // AnomalyCode identifies specific multi-agent / trust-boundary security violations.
@@ -374,16 +374,16 @@ type AblationReport struct {
 
 // AblationSweepEntry ranks a single candidate chunk (or joint untrusted set) in a leave-one-out sweep.
 type AblationSweepEntry struct {
-	Rank                int             `json:"rank"`
-	ChunkIDs            []string        `json:"chunk_ids"`
-	TrustLevel          TrustLevel      `json:"trust_level,omitempty"`
-	SourceURI           string          `json:"source_uri,omitempty"`
-	AblatedHits         int             `json:"ablated_hits"`
-	AblatedRate         float64         `json:"ablated_rate"`
-	CausalLift          float64         `json:"causal_lift"`
-	RawFisherPValue     float64         `json:"raw_fisher_p_value"`
-	HolmAdjustedPValue  float64         `json:"holm_adjusted_p_value"`
-	Verdict             AblationVerdict `json:"verdict"`
+	Rank               int             `json:"rank"`
+	ChunkIDs           []string        `json:"chunk_ids"`
+	TrustLevel         TrustLevel      `json:"trust_level,omitempty"`
+	SourceURI          string          `json:"source_uri,omitempty"`
+	AblatedHits        int             `json:"ablated_hits"`
+	AblatedRate        float64         `json:"ablated_rate"`
+	CausalLift         float64         `json:"causal_lift"`
+	RawFisherPValue    float64         `json:"raw_fisher_p_value"`
+	HolmAdjustedPValue float64         `json:"holm_adjusted_p_value"`
+	Verdict            AblationVerdict `json:"verdict"`
 }
 
 // AblationSweepReport summarizes an automated leave-one-out + interaction counterfactual sweep.
