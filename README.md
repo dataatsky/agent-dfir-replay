@@ -10,6 +10,7 @@
 [![CGO_ENABLED=0](https://img.shields.io/badge/Static_Binary-CGO__ENABLED%3D0-38BDF8?style=for-the-badge)](Makefile)
 [![Cryptography](https://img.shields.io/badge/Custody-AES--256--GCM_%2B_Ed25519-F59E0B?style=for-the-badge)](internal/crypto/custody.go)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-GenAI_%2B_W3C_MCP-6366F1?style=for-the-badge)](docs/instrumentation-guide.md)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
 
 <h3>Prove <em>why</em> an AI agent went rogue—with cryptographic custody and statistical proof.</h3>
 
@@ -225,3 +226,9 @@ agent-dfir-replay/
 ```
 
 </details>
+
+---
+
+## 📄 License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (see also [NOTICE](NOTICE)).

@@ -54,9 +54,9 @@ jobs:
               -o "${STAGE}/dfir-replay" ./cmd/dfir-replay
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" \
               -o "${STAGE}/scenario-poisoning" ./cmd/scenario-poisoning
-            cp README.md "${STAGE}/"
+            cp README.md LICENSE NOTICE "${STAGE}/"
             tar -C "${STAGE}" -czf "dist/agent-dfir-replay_${VERSION}_${GOOS}_${GOARCH}.tar.gz" \
-              dfir-replay scenario-poisoning README.md
+              dfir-replay scenario-poisoning README.md LICENSE NOTICE
             rm -rf "${STAGE}"
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
