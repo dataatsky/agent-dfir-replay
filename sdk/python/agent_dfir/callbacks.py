@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
 from typing import Any, Dict, List, Optional
@@ -162,3 +163,32 @@ class OpenAIAgentsDFIRHook:
             ]
         )
         return child
+
+
+class AsyncLangChainDFIRCallback:
+    """Asyncio-friendly LangChain/LangGraph callback offloading forensic HTTP I/O off the event loop."""
+
+    def __init__(
+        self,
+        client: DFIRClient,
+        span_ctx: Optional[SpanContext] = None,
+        system_prompt: str = "",
+        model: str = "unknown-model",
+    ) -> None:
+        self._sync = LangChainDFIRCallback(client, span_ctx=span_ctx, system_prompt=system_prompt, model=model)
+
+    @property
+    def ctx(self) -> SpanContext:
+        return self._sync.ctx
+
+    async def on_retriever_end(self, documents: List[Any], **kwargs: Any) -> None:
+        await asyncio.to_thread(self._sync.on_retriever_end, documents, **kwargs)
+
+    async def on_llm_start(self, serialized: Dict[str, Any], prompts: List[str], **kwargs: Any) -> None:
+        await asyncio.to_thread(self._sync.on_llm_start, serialized, prompts, **kwargs)
+
+    async def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        await asyncio.to_thread(self._sync.on_llm_end, response, **kwargs)
+
+    async def on_tool_start(self, serialized: Dict[str, Any], input_str: str, **kwargs: Any) -> None:
+        await asyncio.to_thread(self._sync.on_tool_start, serialized, input_str, **kwargs)

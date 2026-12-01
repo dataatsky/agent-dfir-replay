@@ -57,3 +57,16 @@ go run ./examples/enterprise-http-mcp
 | **Kubernetes Hourly Verification CronJob** | [examples/enterprise-deploy/k8s-cronjob-verify.yaml](../examples/enterprise-deploy/k8s-cronjob-verify.yaml) | Hardened non-root, read-only-rootfs K8s job verifying S3 CAS + SQLite spans + Memory WAL with IRSA and secret-mounted keys |
 | **Local Enterprise S3 Stack (MinIO)** | [examples/enterprise-deploy/docker-compose.minio.yaml](../examples/enterprise-deploy/docker-compose.minio.yaml) | Running `dfir-replay` against an S3-compatible MinIO object store with AES-256-GCM encryption enabled |
 | **Polyglot Python / LangGraph Agent** | [examples/python-langgraph-otel/instrument_agent.py](../examples/python-langgraph-otel/instrument_agent.py) | Writing canonical `dfir.cas.v1` snapshots and OTLP/JSON traces from Python for `dfir-replay ingest` and `ablate` |
+
+---
+
+## Zero-Dependency Infrastructure Trust Boundaries & Operational Limits
+
+`agent-dfir-replay` intentionally ships with **zero external Go dependencies** (`CGO_ENABLED=0`) for minimal supply-chain surface and straightforward SOC auditing. Operators deploying at scale should account for the following explicit boundaries:
+
+| Subsystem | Supported Today | Explicit Boundary / Mitigation |
+| :--- | :--- | :--- |
+| **SQLite3 Ledger (`internal/sqlite`)** | Hex-encoded `CAST(X'...' AS TEXT)` SQL literals (immune to escaping/injection bugs), WAL mode, `.timeout 10000`, and exponential-backoff `SQLITE_BUSY` retries. | Single-writer per SQLite file. Partition **one store per tenant** (`tenants/<tid>/forensic.db`) and funnel writes through a single `dfir-replay serve` collector per tenant. |
+| **AWS SigV4 (`S3`, `Bedrock`, `AWS KMS`)** | Static IAM keys (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) and temporary STS credentials (`AWS_SESSION_TOKEN`), canonical header sorting, pagination, and retry/backoff. Verified against real MinIO in CI. | Native EC2 IMDSv2 / IRSA token auto-refresh is not embedded. Inject short-lived STS credentials via Kubernetes IRSA credential sidecars or CronJob env projections. |
+| **GCP Cloud KMS (`internal/crypto/kms.go`)** | Direct Cloud KMS v1 `:encrypt`/`:decrypt` with `additionalAuthenticatedData` bound to `dfir.cas.v1:<sha256>`. | Expects a valid OAuth2 access token (`DFIR_GCP_ACCESS_TOKEN`); refresh out-of-band via Workload Identity Federation / sidecar. |
+| **HashiCorp Vault Transit (`internal/crypto/kms.go`)** | Transit `/encrypt` and `/decrypt` with AAD `context` binding and optional Enterprise `VAULT_NAMESPACE`. | Inject short-lived Vault Agent tokens (`VAULT_TOKEN`) and restrict policy solely to `transit/encrypt/<tenant-key>` on collectors and `transit/decrypt/<tenant-key>` on auditors. |

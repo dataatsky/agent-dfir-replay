@@ -139,3 +139,53 @@ jobs:
         run: |
           docker run --rm dfir-replay:ci --help
           docker run --rm --entrypoint id dfir-replay:ci | grep -q "uid=10001"
+
+  s3-contract-and-fuzz:
+    name: Live S3 SigV4 Contract & Go Fuzz Smoke Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+
+      - name: Install SQLite CLI
+        run: sudo apt-get update && sudo apt-get install -y sqlite3
+
+      - name: Start Live Versity S3 SigV4 Gateway
+        run: |
+          mkdir -p /tmp/dfir-s3-data/dfir-ci-bucket
+          chmod -R 0777 /tmp/dfir-s3-data
+          docker run -d --name dfir-s3 \
+            -p 127.0.0.1:9000:7070 \
+            -v /tmp/dfir-s3-data:/data \
+            -e ROOT_ACCESS_KEY=dfiradmin \
+            -e ROOT_SECRET_KEY=dfirsecretpass \
+            versity/versitygw:latest posix /data
+          for i in $(seq 1 20); do
+            if curl -s -o /dev/null http://127.0.0.1:9000/; then break; fi
+            sleep 1
+          done
+
+      - name: Run Live S3 SigV4 Multi-Tenant Contract Test
+        env:
+          DFIR_TEST_MINIO_ENDPOINT: http://127.0.0.1:9000
+          DFIR_TEST_MINIO_BUCKET: dfir-ci-bucket
+          DFIR_TEST_MINIO_ACCESS_KEY: dfiradmin
+          DFIR_TEST_MINIO_SECRET_KEY: dfirsecretpass
+        run: go test -v -race -count=1 -run TestMinIO_Contract ./tests/...
+
+      - name: Stop S3 Gateway Container
+        if: always()
+        run: docker rm -f dfir-s3 || true
+
+      - name: Run Native Go Fuzz Smoke Tests (3s per parser)
+        run: |
+          go test -fuzz=FuzzParseTraceContext -fuzztime=3s ./internal/telemetry
+          go test -fuzz=FuzzParseTraceExport -fuzztime=3s ./internal/telemetry
+          go test -fuzz=FuzzAblateSnapshot -fuzztime=3s ./internal/engine
+          go test -fuzz=FuzzParseLLMAndMCP -fuzztime=3s ./internal/server

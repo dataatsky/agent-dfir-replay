@@ -15,3 +15,6 @@ keywords = ["dfir", "ai-security", "opentelemetry", "langgraph", "mcp", "multi-a
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["agent_dfir*"]
+
+[tool.setuptools.package-data]
+agent_dfir = ["py.typed"]

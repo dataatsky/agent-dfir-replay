@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+import * as sdk from "../src/index.mjs";
 import {
   DFIRClient,
   createRootContext,
@@ -93,5 +97,27 @@ test("DFIRClient and withDFIRMiddleware stream to collector", async () => {
     assert.equal(received[0].auth, "Bearer secret-bearer");
   } finally {
     await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test("malformed W3C traceparent headers return null", () => {
+  const bad = [
+    "",
+    "invalid",
+    "00-" + "0".repeat(32) + "-1122334455667788-01",
+    "00-abcdef0123456789abcdef0123456789-" + "0".repeat(16) + "-01",
+    "00-gggggggggggggggggggggggggggggggg-1122334455667788-01",
+  ];
+  for (const h of bad) {
+    assert.equal(parseTraceContext(h, "", "sec"), null);
+  }
+});
+
+test("runtime exports match src/index.d.ts declarations (zero drift)", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const dts = fs.readFileSync(path.join(dir, "..", "src", "index.d.ts"), "utf8");
+  for (const name of Object.keys(sdk)) {
+    const pattern = new RegExp(`export\\s+(const|function|class)\\s+${name}\\b`);
+    assert.match(dts, pattern, `Exported runtime symbol "${name}" is missing from src/index.d.ts`);
   }
 });

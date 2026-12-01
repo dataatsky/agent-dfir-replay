@@ -1,0 +1,33 @@
+# Version control & CI metadata
+.git
+.github
+.gitignore
+.golangci.yml
+
+# Local forensic runtime state, private keys & databases
+.forensic
+.forensic*
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
+incident_report.md
+
+# Local compiled binaries & release artifacts
+bin/
+dist/
+coverage.out
+
+# SDK build caches & test artifacts
+**/__pycache__/
+*.pyc
+node_modules/
+
+# Docs, marketing assets & local OS junk
+docs/
+examples/
+sdk/
+packaging/
+tests/
+.DS_Store

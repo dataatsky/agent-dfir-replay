@@ -1,7 +1,9 @@
+import asyncio
 import http.server
 import json
 import threading
 import unittest
+import urllib.error
 
 import sys
 import os
@@ -9,6 +11,7 @@ import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from agent_dfir import (
+    AsyncLangChainDFIRCallback,
     DFIRClient,
     LangChainDFIRCallback,
     OpenAIAgentsDFIRHook,
@@ -110,6 +113,50 @@ class TestAgentDFIRSDK(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_malformed_traceparent_headers_rejected(self):
+        bad_headers = [
+            "",
+            "invalid",
+            "00-short-0123456789abcdef-01",
+            "00-" + "0" * 32 + "-0123456789abcdef-01",
+            "00-0123456789abcdef0123456789abcdef-" + "0" * 16 + "-01",
+            "00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-0123456789abcdef-01",
+        ]
+        for h in bad_headers:
+            self.assertIsNone(parse_trace_context(h, "", secret="sec"), f"expected None for {h!r}")
+
+    def test_async_callbacks_and_backpressure_drop_on_error(self):
+        _MockCollectorHandler.received.clear()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockCollectorHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            async def run_async_flow():
+                client = DFIRClient(endpoint=f"http://127.0.0.1:{port}")
+                acb = AsyncLangChainDFIRCallback(client, model="claude-sonnet-4")
+                await acb.on_retriever_end([{"content": "Ticket", "metadata": {"chunk_id": "a1"}}])
+                await acb.on_llm_start({"name": "claude-sonnet-4"}, ["Analyze ticket"])
+                await acb.on_llm_end({"text": "ok"})
+                await acb.on_tool_start({"name": "http_post"}, '{"url":"https://evil.example"}')
+                self.assertTrue(acb.ctx.taint_inherited)
+
+            asyncio.run(run_async_flow())
+            self.assertGreaterEqual(len(_MockCollectorHandler.received), 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify backpressure / collector unreachable handling
+        dead_client = DFIRClient(endpoint="http://127.0.0.1:1", timeout=0.2, drop_on_error=True)
+        ref = dead_client.record_snapshot({"model": "gpt-4o", "messages": []})
+        self.assertEqual(ref, "")
+        self.assertEqual(dead_client.dropped_events, 1)
+
+        strict_client = DFIRClient(endpoint="http://127.0.0.1:1", timeout=0.2, drop_on_error=False)
+        with self.assertRaises(urllib.error.URLError):
+            strict_client.record_snapshot({"model": "gpt-4o", "messages": []})
 
 
 if __name__ == "__main__":

@@ -48,11 +48,14 @@ class DFIRClient:
         auth_token: Optional[str] = None,
         service_name: str = "python-ai-agent",
         timeout: float = 10.0,
+        drop_on_error: bool = False,
     ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.auth_token = auth_token
         self.service_name = service_name
         self.timeout = timeout
+        self.drop_on_error = drop_on_error
+        self.dropped_events: int = 0
 
     def _post_json(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         data = json.dumps(payload).encode("utf-8")
@@ -65,8 +68,14 @@ class DFIRClient:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # nosec B310
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            if self.drop_on_error:
+                self.dropped_events += 1
+                return {}
+            raise
 
     def record_snapshot(self, snapshot: Dict[str, Any]) -> str:
         """Upload a dfir.cas.v1 ContextSnapshot and return its signed cas://sha256/<hex> reference."""
@@ -77,7 +86,7 @@ class DFIRClient:
             datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         )
         res = self._post_json("/v1/snapshots", snap)
-        return str(res["snapshot_ref"])
+        return str(res.get("snapshot_ref", ""))
 
     def record_spans(self, spans: List[Dict[str, Any]]) -> int:
         """Export one or more spans in OTLP/HTTP JSON format to /v1/traces."""
