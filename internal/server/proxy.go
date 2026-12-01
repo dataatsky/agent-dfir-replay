@@ -208,7 +208,7 @@ func (p *ForensicProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetURL := joinUpstreamURL(p.upstream, r.URL)
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(forwardBody))
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(forwardBody)) // #nosec G704 -- upstream scheme/host is pinned to operator-configured target by joinUpstreamURL
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("build upstream request: %v", err))
 		return
