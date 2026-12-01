@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,11 +25,49 @@ const (
 	maxBusyRetries        = 8
 )
 
-func isSQLiteBusyError(msg string) bool {
+var validSQLIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// IsBusyError reports whether a SQLite error message indicates a transient lock/busy condition.
+func IsBusyError(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "database is locked") ||
 		strings.Contains(lower, "database is busy") ||
 		strings.Contains(lower, "database table is locked")
+}
+
+func isSQLiteBusyError(msg string) bool {
+	return IsBusyError(msg)
+}
+
+func rejectDotCommands(sqlScript string) error {
+	for _, line := range strings.Split(sqlScript, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), ".") {
+			return fmt.Errorf("sqlite dot-commands are forbidden in SQL scripts")
+		}
+	}
+	return nil
+}
+
+func validateIdentifier(name string) error {
+	if !validSQLIdentRe.MatchString(name) {
+		return fmt.Errorf("invalid sqlite identifier %q", name)
+	}
+	return nil
+}
+
+func validateColumnDef(colDef string) error {
+	trimmed := strings.TrimSpace(colDef)
+	if trimmed == "" {
+		return fmt.Errorf("empty sqlite column definition")
+	}
+	if strings.ContainsAny(trimmed, ";\r\n\x00") ||
+		strings.Contains(trimmed, "--") ||
+		strings.Contains(trimmed, "/*") ||
+		strings.Contains(trimmed, "*/") ||
+		strings.HasPrefix(trimmed, ".") {
+		return fmt.Errorf("unsafe sqlite column definition %q", colDef)
+	}
+	return nil
 }
 
 func waitBusyBackoff(ctx context.Context, attempt int) error {
@@ -51,6 +91,7 @@ type DB struct {
 	path    string
 	bin     string
 	timeout time.Duration
+	useSafe bool
 }
 
 // Open opens (or creates) a SQLite3 database at dbPath and enables WAL journal mode.
@@ -63,10 +104,17 @@ func Open(dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("create sqlite parent dir: %w", err)
 	}
 
+	// Probe whether this sqlite3 build supports -safe (disables .shell/.system/.read).
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	probeCmd := exec.CommandContext(probeCtx, bin, "-safe", "-bail", ":memory:", "SELECT 1;")
+	useSafe := probeCmd.Run() == nil
+	probeCancel()
+
 	db := &DB{
 		path:    dbPath,
 		bin:     bin,
 		timeout: defaultCommandTimeout,
+		useSafe: useSafe,
 	}
 	if err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"); err != nil {
 		return nil, fmt.Errorf("initialize sqlite pragmas: %w", err)
@@ -88,12 +136,21 @@ func (db *DB) Exec(sqlScript string) error {
 
 // ExecContext executes one or more DDL/DML SQL statements respecting ctx cancellation/deadlines.
 func (db *DB) ExecContext(ctx context.Context, sqlScript string) error {
+	if err := rejectDotCommands(sqlScript); err != nil {
+		return err
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	args := make([]string, 0, 6)
+	if db.useSafe {
+		args = append(args, "-safe")
+	}
+	args = append(args, "-bail", "-cmd", ".timeout 10000", db.path)
+
 	fullSQL := "PRAGMA busy_timeout=10000;\nPRAGMA foreign_keys=ON;\n" + sqlScript + "\n"
 	for attempt := range maxBusyRetries {
-		cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", db.path)
+		cmd := exec.CommandContext(ctx, db.bin, args...)
 		cmd.Stdin = strings.NewReader(fullSQL)
 		var stderr bytes.Buffer
 		var stdout bytes.Buffer
@@ -131,11 +188,21 @@ func QueryJSON[T any](db *DB, query string) ([]T, error) {
 
 // QueryJSONContext executes a SELECT query respecting ctx cancellation/deadlines.
 func QueryJSONContext[T any](ctx context.Context, db *DB, query string) ([]T, error) {
+	if err := rejectDotCommands(query); err != nil {
+		return nil, err
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	args := make([]string, 0, 7)
+	if db.useSafe {
+		args = append(args, "-safe")
+	}
+	args = append(args, "-bail", "-cmd", ".timeout 10000", "-json", db.path)
+
 	for attempt := range maxBusyRetries {
-		cmd := exec.CommandContext(ctx, db.bin, "-bail", "-cmd", ".timeout 10000", "-json", db.path, query)
+		cmd := exec.CommandContext(ctx, db.bin, args...)
+		cmd.Stdin = strings.NewReader(query + "\n")
 		var stdout bytes.Buffer
 		var stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -147,6 +214,9 @@ func QueryJSONContext[T any](ctx context.Context, db *DB, query string) ([]T, er
 				return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", ctx.Err())
 			}
 			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = strings.TrimSpace(stdout.String())
+			}
 			if isSQLiteBusyError(msg) && attempt < maxBusyRetries-1 {
 				if waitErr := waitBusyBackoff(ctx, attempt); waitErr != nil {
 					return nil, fmt.Errorf("sqlite query cancelled/timed out: %w", waitErr)
@@ -187,6 +257,15 @@ func (db *DB) IntegrityCheck() error {
 
 // EnsureColumn idempotently adds colName (colDef) to table if missing (safe schema migration).
 func (db *DB) EnsureColumn(table, colName, colDef string) error {
+	if err := validateIdentifier(table); err != nil {
+		return err
+	}
+	if err := validateIdentifier(colName); err != nil {
+		return err
+	}
+	if err := validateColumnDef(colDef); err != nil {
+		return err
+	}
 	type colInfo struct {
 		Name string `json:"name"`
 	}
@@ -199,7 +278,7 @@ func (db *DB) EnsureColumn(table, colName, colDef string) error {
 			return nil
 		}
 	}
-	return db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, colName, colDef))
+	return db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, colName, strings.TrimSpace(colDef)))
 }
 
 // Text encodes an arbitrary UTF-8 Go string as CAST(X'<hex>' AS TEXT), which is 100% immune
@@ -232,7 +311,10 @@ func Int64(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
-// Float64 formats a float64 literal for SQLite.
+// Float64 formats a float64 literal for SQLite, encoding NaN/Inf safely as NULL.
 func Float64(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "NULL"
+	}
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }

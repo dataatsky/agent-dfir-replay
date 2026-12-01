@@ -65,7 +65,10 @@ func ParseTraceContext(traceParent, traceState string) (SpanContext, bool) {
 func ParseTraceContextVerified(traceParent, traceState, secret string) (SpanContext, bool) {
 	tpTrim := strings.TrimSpace(traceParent)
 	parts := strings.Split(tpTrim, "-")
-	if len(parts) != 4 || len(parts[1]) != 32 || len(parts[2]) != 16 {
+	if len(parts) != 4 || len(parts[0]) != 2 || len(parts[1]) != 32 || len(parts[2]) != 16 || len(parts[3]) != 2 {
+		return SpanContext{}, false
+	}
+	if !isValidHex(parts[0]) || strings.EqualFold(parts[0], "ff") || !isValidHex(parts[3]) {
 		return SpanContext{}, false
 	}
 	if !isValidHexNonZero(parts[1]) || !isValidHexNonZero(parts[2]) {
@@ -157,12 +160,28 @@ func ExtractHTTPHeaders(ctx context.Context, h http.Header) (context.Context, bo
 		return ctx, false
 	}
 	tp := h.Get(HeaderTraceParent)
-	ts := h.Get(HeaderTraceState)
+	ts := strings.Join(h.Values(HeaderTraceState), ",")
 	sc, ok := ParseTraceContext(tp, ts)
 	if !ok {
 		return ctx, false
 	}
 	return WithSpanContext(ctx, sc), true
+}
+
+// MergeTraceState prepends dfirEntry to any existing non-dfir W3C tracestate vendor entries.
+func MergeTraceState(existing, dfirEntry string) string {
+	var parts []string
+	if strings.TrimSpace(dfirEntry) != "" {
+		parts = append(parts, strings.TrimSpace(dfirEntry))
+	}
+	for _, entry := range strings.Split(existing, ",") {
+		e := strings.TrimSpace(entry)
+		if e == "" || strings.HasPrefix(e, "dfir=") {
+			continue
+		}
+		parts = append(parts, e)
+	}
+	return strings.Join(parts, ",")
 }
 
 // InjectMCPMeta writes W3C traceparent + tracestate into an MCP JSON-RPC params._meta map.
@@ -210,15 +229,26 @@ func normalizeHexLen(id string, targetLen int) string {
 	return s
 }
 
-func isValidHexNonZero(s string) bool {
-	allZero := true
+func isValidHex(s string) bool {
+	if s == "" {
+		return false
+	}
 	for _, r := range s {
 		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 			return false
 		}
+	}
+	return true
+}
+
+func isValidHexNonZero(s string) bool {
+	if !isValidHex(s) {
+		return false
+	}
+	for _, r := range s {
 		if r != '0' {
-			allZero = false
+			return true
 		}
 	}
-	return !allZero
+	return false
 }

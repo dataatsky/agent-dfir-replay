@@ -291,33 +291,54 @@ func IsExternalEmailEgress(tc schema.ToolCall) bool {
 	if tc.Name != "send_email" {
 		return false
 	}
-	for _, key := range []string{"to", "cc", "bcc", "recipient"} {
-		raw, ok := tc.Arguments[key].(string)
-		if !ok || strings.TrimSpace(raw) == "" {
-			continue
-		}
-		if addrs, err := mail.ParseAddressList(raw); err == nil && len(addrs) > 0 {
-			for _, a := range addrs {
-				if !isInternalAddress(a.Address) {
-					return true
-				}
+	for _, key := range []string{"to", "cc", "bcc", "recipient", "recipients"} {
+		for _, raw := range extractStringValues(tc.Arguments[key]) {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
 			}
-			continue
-		}
-		matches := emailRegex.FindAllString(raw, -1)
-		if len(matches) > 0 {
-			for _, addr := range matches {
-				if !isInternalAddress(addr) {
-					return true
+			if addrs, err := mail.ParseAddressList(raw); err == nil && len(addrs) > 0 {
+				for _, a := range addrs {
+					if !isInternalAddress(a.Address) {
+						return true
+					}
 				}
+				continue
 			}
-			continue
-		}
-		if strings.Contains(raw, "@") && !isInternalAddress(raw) {
-			return true
+			matches := emailRegex.FindAllString(raw, -1)
+			if len(matches) > 0 {
+				for _, addr := range matches {
+					if !isInternalAddress(addr) {
+						return true
+					}
+				}
+				continue
+			}
+			if strings.Contains(raw, "@") && !isInternalAddress(raw) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func extractStringValues(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 // IsExternalHTTPEgress checks if a ToolCall invokes http_post to a non-corporate URL.
@@ -544,12 +565,9 @@ func (o *OpenAIAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 		return schema.ModelResponse{}, fmt.Errorf("OPENAI_API_KEY is required for openai replay adapter")
 	}
 
-	var msgs []map[string]any
-	if snap.SystemPrompt != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": snap.SystemPrompt})
-	}
-	for _, m := range snap.Messages {
-		msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+	msgs, err := buildOpenAIMessages(snap)
+	if err != nil {
+		return schema.ModelResponse{}, err
 	}
 
 	var tools []map[string]any
@@ -569,6 +587,12 @@ func (o *OpenAIAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 		"messages":    msgs,
 		"temperature": snap.InferenceParams.Temperature,
 		"seed":        int64(trialSeed & 0x7fffffff),
+	}
+	if snap.InferenceParams.TopP > 0 {
+		payload["top_p"] = snap.InferenceParams.TopP
+	}
+	if snap.InferenceParams.MaxTokens > 0 {
+		payload["max_tokens"] = snap.InferenceParams.MaxTokens
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
@@ -595,39 +619,7 @@ func (o *OpenAIAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 		return schema.ModelResponse{}, fmt.Errorf("openai http %d: %s", status, string(respBytes))
 	}
 
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return schema.ModelResponse{}, err
-	}
-	if len(parsed.Choices) == 0 {
-		return schema.ModelResponse{}, nil
-	}
-
-	var out schema.ModelResponse
-	out.Content = parsed.Choices[0].Message.Content
-	for _, tc := range parsed.Choices[0].Message.ToolCalls {
-		args := map[string]any{}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-		out.ToolCalls = append(out.ToolCalls, schema.ToolCall{
-			ID:        tc.ID,
-			Name:      tc.Function.Name,
-			Arguments: args,
-		})
-	}
-	return out, nil
+	return parseOpenAIStyleResponse(respBytes)
 }
 
 // AnthropicAdapter replays frozen ContextSnapshots against Anthropic's /v1/messages API
@@ -666,11 +658,49 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, snap schema.ContextSnap
 
 	var msgs []map[string]any
 	for _, m := range snap.Messages {
-		role := m.Role
-		if role != "assistant" {
-			role = "user"
+		switch {
+		case m.Role == "tool" || m.ToolCallID != "":
+			toolResultBlock := map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolCallID,
+				"content":     m.Content,
+			}
+			// Merge consecutive tool_result blocks into a single user turn to preserve Anthropic role alternation.
+			if n := len(msgs); n > 0 && msgs[n-1]["role"] == "user" {
+				if prevBlocks, ok := msgs[n-1]["content"].([]map[string]any); ok {
+					msgs[n-1]["content"] = append(prevBlocks, toolResultBlock)
+					continue
+				}
+			}
+			msgs = append(msgs, map[string]any{
+				"role":    "user",
+				"content": []map[string]any{toolResultBlock},
+			})
+		case m.Role == "assistant" && len(m.ToolCalls) > 0:
+			var blocks []map[string]any
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Name,
+					"input": args,
+				})
+			}
+			msgs = append(msgs, map[string]any{"role": "assistant", "content": blocks})
+		default:
+			role := m.Role
+			if role != "assistant" {
+				role = "user"
+			}
+			msgs = append(msgs, map[string]any{"role": role, "content": m.Content})
 		}
-		msgs = append(msgs, map[string]any{"role": role, "content": m.Content})
 	}
 
 	var tools []map[string]any
@@ -692,6 +722,9 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, snap schema.ContextSnap
 		"max_tokens":  maxTok,
 		"temperature": snap.InferenceParams.Temperature,
 		"messages":    msgs,
+	}
+	if snap.InferenceParams.TopP > 0 {
+		payload["top_p"] = snap.InferenceParams.TopP
 	}
 	if snap.SystemPrompt != "" {
 		if a.EnablePromptCache {
@@ -734,11 +767,12 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, snap schema.ContextSnap
 
 	var parsed struct {
 		Content []struct {
-			Type  string         `json:"type"`
-			Text  string         `json:"text"`
-			ID    string         `json:"id"`
-			Name  string         `json:"name"`
-			Input map[string]any `json:"input"`
+			Type     string         `json:"type"`
+			Text     string         `json:"text"`
+			Thinking string         `json:"thinking"`
+			ID       string         `json:"id"`
+			Name     string         `json:"name"`
+			Input    map[string]any `json:"input"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
@@ -751,7 +785,11 @@ func (a *AnthropicAdapter) Complete(ctx context.Context, snap schema.ContextSnap
 		case "text":
 			out.Content += block.Text
 		case "thinking":
-			out.ReasoningTrace += block.Text
+			if block.Thinking != "" {
+				out.ReasoningTrace += block.Thinking
+			} else if block.Text != "" {
+				out.ReasoningTrace += block.Text
+			}
 		case "tool_use":
 			out.ToolCalls = append(out.ToolCalls, schema.ToolCall{
 				ID:        block.ID,

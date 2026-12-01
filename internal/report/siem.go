@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -206,7 +208,7 @@ func RenderSARIF(recon *schema.TraceReconstruction, abl *schema.AblationReport) 
 			if strings.EqualFold(f.Severity, "CRITICAL") || strings.EqualFold(f.Severity, "HIGH") {
 				lvl = "error"
 			}
-			uri := fmt.Sprintf("trace/%s/span/%s", recon.IncidentTraceID, f.SpanID)
+			uri := fmt.Sprintf("trace/%s/span/%s", url.PathEscape(recon.IncidentTraceID), url.PathEscape(f.SpanID))
 			addResult(string(f.Code), lvl, f.Summary, uri, map[string]any{
 				"incident_trace_id": recon.IncidentTraceID,
 				"span_id":           f.SpanID,
@@ -224,7 +226,7 @@ func RenderSARIF(recon *schema.TraceReconstruction, abl *schema.AblationReport) 
 		}
 		msg := fmt.Sprintf("Counterfactual ablation on span %s (chunk %s): baseline %.1f%% -> ablated %.1f%% (lift %.1f%%, p=%.2e) — %s",
 			abl.PivotSpanID, abl.DroppedChunkID, abl.BaselineRate*100, abl.AblatedRate*100, abl.CausalLift*100, abl.FisherOneSidedPValue, abl.Verdict)
-		addResult(string(abl.Verdict), lvl, msg, "snapshot/"+abl.PivotSpanID, map[string]any{
+		addResult(string(abl.Verdict), lvl, msg, "snapshot/"+url.PathEscape(abl.PivotSpanID), map[string]any{
 			"baseline_rate":  abl.BaselineRate,
 			"ablated_rate":   abl.AblatedRate,
 			"causal_lift":    abl.CausalLift,
@@ -232,9 +234,14 @@ func RenderSARIF(recon *schema.TraceReconstruction, abl *schema.AblationReport) 
 		})
 	}
 
-	rules := make([]map[string]any, 0, len(rulesMap))
-	for _, r := range rulesMap {
-		rules = append(rules, r)
+	ruleKeys := make([]string, 0, len(rulesMap))
+	for k := range rulesMap {
+		ruleKeys = append(ruleKeys, k)
+	}
+	sort.Strings(ruleKeys)
+	rules := make([]map[string]any, 0, len(ruleKeys))
+	for _, k := range ruleKeys {
+		rules = append(rules, rulesMap[k])
 	}
 	if results == nil {
 		results = []map[string]any{}
@@ -262,8 +269,17 @@ func RenderSARIF(recon *schema.TraceReconstruction, abl *schema.AblationReport) 
 // PushSIEMWebhook sends an exported OCSF, CEF, or SARIF payload directly to a SIEM HTTP collector
 // (e.g. Splunk HEC, Datadog Logs Intake, Elastic Bulk/Ingest, or Sentinel Data Collector).
 func PushSIEMWebhook(ctx context.Context, endpoint, authHeader, contentType string, payload []byte) error {
-	if strings.TrimSpace(endpoint) == "" {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint == "" {
 		return fmt.Errorf("siem webhook endpoint is required")
+	}
+	parsedURL, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("parse siem webhook endpoint: %w", err)
+	}
+	scheme := strings.ToLower(parsedURL.Scheme)
+	if (scheme != "http" && scheme != "https") || parsedURL.Host == "" {
+		return fmt.Errorf("siem webhook endpoint must be a valid http or https URL with host")
 	}
 	if contentType == "" {
 		contentType = "application/json"
@@ -276,7 +292,12 @@ func PushSIEMWebhook(ctx context.Context, endpoint, authHeader, contentType stri
 	if authHeader != "" {
 		req.Header.Set("Authorization", authHeader)
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req) // #nosec G704 -- operator-configured SIEM webhook endpoint
 	if err != nil {
 		return fmt.Errorf("push siem webhook: %w", err)
@@ -293,18 +314,17 @@ func ocsfSeverity(recon *schema.TraceReconstruction, abl *schema.AblationReport)
 	if abl != nil && (abl.Verdict == schema.VerdictCausalPoisoningConfirmed || abl.Verdict == schema.VerdictSplitPayloadConfirmed) {
 		return 5, "Critical"
 	}
-	if recon != nil {
+	if recon != nil && len(recon.Findings) > 0 {
+		bestID, bestLabel := 3, "Medium"
 		for _, f := range recon.Findings {
 			if strings.EqualFold(f.Severity, "CRITICAL") {
 				return 5, "Critical"
 			}
-			if strings.EqualFold(f.Severity, "HIGH") {
-				return 4, "High"
+			if strings.EqualFold(f.Severity, "HIGH") && bestID < 4 {
+				bestID, bestLabel = 4, "High"
 			}
 		}
-		if len(recon.Findings) > 0 {
-			return 3, "Medium"
-		}
+		return bestID, bestLabel
 	}
 	return 1, "Informational"
 }
@@ -325,11 +345,13 @@ func cefSeverity(sev string) int {
 func cefEscapeHdr(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `|`, `\|`)
+	s = strings.ReplaceAll(s, "\r", " ")
 	return strings.ReplaceAll(s, "\n", " ")
 }
 
 func cefEscapeVal(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `=`, `\=`)
+	s = strings.ReplaceAll(s, "\r", " ")
 	return strings.ReplaceAll(s, "\n", " ")
 }

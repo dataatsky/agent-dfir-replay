@@ -92,14 +92,59 @@ func (g *GeminiAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 
 	var contents []map[string]any
 	for _, m := range snap.Messages {
-		role := "user"
-		if m.Role == "assistant" || m.Role == "model" {
-			role = "model"
+		switch {
+		case m.Role == "tool" || m.ToolCallID != "":
+			fnName := m.Name
+			if fnName == "" {
+				fnName = m.ToolCallID
+			}
+			if fnName == "" {
+				fnName = "tool"
+			}
+			contents = append(contents, map[string]any{
+				"role": "user",
+				"parts": []map[string]any{
+					{
+						"functionResponse": map[string]any{
+							"name": fnName,
+							"response": map[string]any{
+								"result": m.Content,
+							},
+						},
+					},
+				},
+			})
+		case (m.Role == "assistant" || m.Role == "model") && len(m.ToolCalls) > 0:
+			var parts []map[string]any
+			if m.Content != "" {
+				parts = append(parts, map[string]any{"text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				parts = append(parts, map[string]any{
+					"functionCall": map[string]any{
+						"name": tc.Name,
+						"args": args,
+					},
+				})
+			}
+			contents = append(contents, map[string]any{
+				"role":  "model",
+				"parts": parts,
+			})
+		default:
+			role := "user"
+			if m.Role == "assistant" || m.Role == "model" {
+				role = "model"
+			}
+			contents = append(contents, map[string]any{
+				"role":  role,
+				"parts": []map[string]any{{"text": m.Content}},
+			})
 		}
-		contents = append(contents, map[string]any{
-			"role":  role,
-			"parts": []map[string]any{{"text": m.Content}},
-		})
 	}
 
 	genCfg := map[string]any{
@@ -238,12 +283,9 @@ func (a *AzureOpenAIAdapter) Complete(ctx context.Context, snap schema.ContextSn
 		deployment = snap.Model
 	}
 
-	var msgs []map[string]any
-	if snap.SystemPrompt != "" {
-		msgs = append(msgs, map[string]any{"role": "system", "content": snap.SystemPrompt})
-	}
-	for _, m := range snap.Messages {
-		msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+	msgs, err := buildOpenAIMessages(snap)
+	if err != nil {
+		return schema.ModelResponse{}, err
 	}
 
 	var tools []map[string]any
@@ -262,6 +304,12 @@ func (a *AzureOpenAIAdapter) Complete(ctx context.Context, snap schema.ContextSn
 		"messages":    msgs,
 		"temperature": snap.InferenceParams.Temperature,
 		"seed":        int64(trialSeed & 0x7fffffff),
+	}
+	if snap.InferenceParams.TopP > 0 {
+		payload["top_p"] = snap.InferenceParams.TopP
+	}
+	if snap.InferenceParams.MaxTokens > 0 {
+		payload["max_tokens"] = snap.InferenceParams.MaxTokens
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
@@ -338,14 +386,51 @@ func (b *BedrockAdapter) Complete(ctx context.Context, snap schema.ContextSnapsh
 
 	var msgs []map[string]any
 	for _, m := range snap.Messages {
-		role := "user"
-		if m.Role == "assistant" {
-			role = "assistant"
+		switch {
+		case m.Role == "tool" || m.ToolCallID != "":
+			msgs = append(msgs, map[string]any{
+				"role": "user",
+				"content": []map[string]any{
+					{
+						"toolResult": map[string]any{
+							"toolUseId": m.ToolCallID,
+							"content":   []map[string]any{{"text": m.Content}},
+						},
+					},
+				},
+			})
+		case m.Role == "assistant" && len(m.ToolCalls) > 0:
+			var blocks []map[string]any
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				blocks = append(blocks, map[string]any{
+					"toolUse": map[string]any{
+						"toolUseId": tc.ID,
+						"name":      tc.Name,
+						"input":     args,
+					},
+				})
+			}
+			msgs = append(msgs, map[string]any{
+				"role":    "assistant",
+				"content": blocks,
+			})
+		default:
+			role := "user"
+			if m.Role == "assistant" {
+				role = "assistant"
+			}
+			msgs = append(msgs, map[string]any{
+				"role":    role,
+				"content": []map[string]any{{"text": m.Content}},
+			})
 		}
-		msgs = append(msgs, map[string]any{
-			"role":    role,
-			"content": []map[string]any{{"text": m.Content}},
-		})
 	}
 
 	infCfg := map[string]any{
@@ -388,7 +473,7 @@ func (b *BedrockAdapter) Complete(ctx context.Context, snap schema.ContextSnapsh
 		return schema.ModelResponse{}, err
 	}
 
-	reqURL := fmt.Sprintf("%s/model/%s/converse", b.Config.Endpoint, url.PathEscape(modelID))
+	reqURL := fmt.Sprintf("%s/model/%s/converse", b.Config.Endpoint, awsEncodeSegment(modelID))
 	respBytes, status, err := doHTTPWithRetry(ctx, b.Client, func() (*http.Request, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 		if reqErr != nil {
@@ -471,7 +556,30 @@ func (o *OllamaAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 		msgs = append(msgs, map[string]any{"role": "system", "content": snap.SystemPrompt})
 	}
 	for _, m := range snap.Messages {
-		msgs = append(msgs, map[string]any{"role": m.Role, "content": m.Content})
+		msg := map[string]any{"role": m.Role, "content": m.Content}
+		if m.Name != "" {
+			msg["name"] = m.Name
+		}
+		if m.ToolCallID != "" {
+			msg["tool_call_id"] = m.ToolCallID
+		}
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]map[string]any, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				tcs = append(tcs, map[string]any{
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": args,
+					},
+				})
+			}
+			msg["tool_calls"] = tcs
+		}
+		msgs = append(msgs, msg)
 	}
 
 	var tools []map[string]any
@@ -486,14 +594,21 @@ func (o *OllamaAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 		})
 	}
 
+	opts := map[string]any{
+		"temperature": snap.InferenceParams.Temperature,
+		"seed":        int64(trialSeed & 0x7fffffff),
+	}
+	if snap.InferenceParams.TopP > 0 {
+		opts["top_p"] = snap.InferenceParams.TopP
+	}
+	if snap.InferenceParams.MaxTokens > 0 {
+		opts["num_predict"] = snap.InferenceParams.MaxTokens
+	}
 	payload := map[string]any{
 		"model":    snap.Model,
 		"messages": msgs,
 		"stream":   false,
-		"options": map[string]any{
-			"temperature": snap.InferenceParams.Temperature,
-			"seed":        int64(trialSeed & 0x7fffffff),
-		},
+		"options":  opts,
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
@@ -551,6 +666,46 @@ func (o *OllamaAdapter) Complete(ctx context.Context, snap schema.ContextSnapsho
 	return out, nil
 }
 
+func buildOpenAIMessages(snap schema.ContextSnapshot) ([]map[string]any, error) {
+	var msgs []map[string]any
+	if snap.SystemPrompt != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": snap.SystemPrompt})
+	}
+	for _, m := range snap.Messages {
+		msg := map[string]any{"role": m.Role, "content": m.Content}
+		if m.Name != "" {
+			msg["name"] = m.Name
+		}
+		if m.ToolCallID != "" {
+			msg["tool_call_id"] = m.ToolCallID
+		}
+		if len(m.ToolCalls) > 0 {
+			tcs := make([]map[string]any, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if args == nil {
+					args = map[string]any{}
+				}
+				argBytes, err := json.Marshal(args)
+				if err != nil {
+					return nil, fmt.Errorf("marshal tool call %q arguments: %w", tc.Name, err)
+				}
+				tcs = append(tcs, map[string]any{
+					"id":   tc.ID,
+					"type": "function",
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": string(argBytes),
+					},
+				})
+			}
+			msg["tool_calls"] = tcs
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, nil
+}
+
 func parseOpenAIStyleResponse(respBytes []byte) (schema.ModelResponse, error) {
 	var parsed struct {
 		Choices []struct {
@@ -576,7 +731,11 @@ func parseOpenAIStyleResponse(respBytes []byte) (schema.ModelResponse, error) {
 	out.Content = parsed.Choices[0].Message.Content
 	for _, tc := range parsed.Choices[0].Message.ToolCalls {
 		args := map[string]any{}
-		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		if strings.TrimSpace(tc.Function.Arguments) != "" {
+			if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+				return schema.ModelResponse{}, fmt.Errorf("unmarshal tool call %q arguments: %w", tc.Function.Name, err)
+			}
+		}
 		out.ToolCalls = append(out.ToolCalls, schema.ToolCall{
 			ID:        tc.ID,
 			Name:      tc.Function.Name,
@@ -584,6 +743,43 @@ func parseOpenAIStyleResponse(respBytes []byte) (schema.ModelResponse, error) {
 		})
 	}
 	return out, nil
+}
+
+func awsCanonicalURI(u *url.URL, doubleEncode bool) string {
+	rawPath := u.Path
+	if rawPath == "" {
+		return "/"
+	}
+	segs := strings.Split(rawPath, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		enc := awsEncodeSegment(seg)
+		if doubleEncode {
+			enc = awsEncodeSegment(enc)
+		}
+		segs[i] = enc
+	}
+	return strings.Join(segs, "/")
+}
+
+func awsEncodeSegment(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	const hexDigits = "0123456789ABCDEF"
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
 }
 
 func signAWSRequestV4(req *http.Request, payload []byte, service, region, accessKey, secretKey, sessionToken string, now time.Time) {
@@ -607,10 +803,8 @@ func signAWSRequestV4(req *http.Request, payload []byte, service, region, access
 		canonicalHeaders += "x-amz-security-token:" + sessionToken + "\n"
 	}
 
-	canonURI := req.URL.EscapedPath()
-	if canonURI == "" {
-		canonURI = "/"
-	}
+	// AWS SigV4 requires double URI-encoding of path segments for all non-S3 services (including Bedrock).
+	canonURI := awsCanonicalURI(req.URL, service != "s3")
 	canonReq := strings.Join([]string{
 		req.Method,
 		canonURI,

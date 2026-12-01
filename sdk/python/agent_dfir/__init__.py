@@ -11,7 +11,7 @@ from .w3c import (
     extract_mcp_meta,
 )
 from .client import DFIRClient, canonical_json_bytes, snapshot_sha256
-from .callbacks import LangChainDFIRCallback, OpenAIAgentsDFIRHook
+from .callbacks import AsyncLangChainDFIRCallback, LangChainDFIRCallback, OpenAIAgentsDFIRHook
 
 __all__ = [
     "SpanContext",
@@ -26,6 +26,7 @@ __all__ = [
     "canonical_json_bytes",
     "snapshot_sha256",
     "LangChainDFIRCallback",
+    "AsyncLangChainDFIRCallback",
     "OpenAIAgentsDFIRHook",
 ]
 __version__ = "0.2.0"

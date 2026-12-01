@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+import * as sdk from "../src/index.mjs";
 import {
   DFIRClient,
   createRootContext,
@@ -94,4 +98,74 @@ test("DFIRClient and withDFIRMiddleware stream to collector", async () => {
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
+});
+
+test("malformed W3C traceparent headers return null", () => {
+  const bad = [
+    "",
+    "invalid",
+    "00-" + "0".repeat(32) + "-1122334455667788-01",
+    "00-abcdef0123456789abcdef0123456789-" + "0".repeat(16) + "-01",
+    "00-gggggggggggggggggggggggggggggggg-1122334455667788-01",
+  ];
+  for (const h of bad) {
+    assert.equal(parseTraceContext(h, "", "sec"), null);
+  }
+});
+
+test("runtime exports match src/index.d.ts declarations (zero drift)", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const dts = fs.readFileSync(path.join(dir, "..", "src", "index.d.ts"), "utf8");
+  for (const name of Object.keys(sdk)) {
+    const pattern = new RegExp(`export\\s+(const|function|class)\\s+${name}\\b`);
+    assert.match(dts, pattern, `Exported runtime symbol "${name}" is missing from src/index.d.ts`);
+  }
+});
+
+test("withDFIRMiddleware records ERROR span when wrapped fn throws", async () => {
+  const received = [];
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      received.push({ url: req.url, body: JSON.parse(raw) });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/v1/snapshots") {
+        res.end(JSON.stringify({ snapshot_ref: "cas://sha256/" + "a".repeat(64) }));
+      } else {
+        res.end(JSON.stringify({ partialSuccess: {}, ingested: 1 }));
+      }
+    });
+  });
+
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address();
+  try {
+    const client = new DFIRClient({ endpoint: `http://127.0.0.1:${port}`, timeoutMs: 2000 });
+    const ctx = createRootContext({ principal: "ts-err-agent" });
+    const wrapped = withDFIRMiddleware(client, ctx, async () => {
+      throw new Error("provider failure");
+    });
+    await assert.rejects(() => wrapped({ model: "gpt-4o", messages: [] }), /provider failure/);
+    assert.equal(received.length, 2);
+    const span = received[1].body.resourceSpans[0].scopeSpans[0].spans[0];
+    assert.equal(span.status.code, 2);
+    assert.equal(span.status.message, "provider failure");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test("extractHTTPHeaders ignores undefined values and parseTraceContext validates version/flags", () => {
+  const sc = createRootContext({ principal: "hdr-agent", taintInherited: true });
+  const headers = {
+    traceparent: formatTraceParent(sc),
+    tracestate: ["vendor=1", formatTraceState(sc, "")],
+    "x-optional": undefined,
+  };
+  const parsed = extractHTTPHeaders(headers, "");
+  assert.ok(parsed);
+  assert.equal(parsed.taintInherited, true);
+  assert.equal(parseTraceContext("ff-" + "1".repeat(32) + "-" + "2".repeat(16) + "-01"), null);
+  assert.equal(parseTraceContext("00-" + "1".repeat(32) + "-" + "2".repeat(16) + "-zz"), null);
 });

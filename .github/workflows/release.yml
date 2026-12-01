@@ -12,17 +12,22 @@ on:
         type: string
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
+  contents: read
 
 jobs:
   release-binaries:
     name: Cross-Compile Static Binaries & SBOM
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -32,18 +37,26 @@ jobs:
 
       - name: Determine release version
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if ! printf '%s\n' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Build release archives
+        env:
+          VERSION: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist
-          VERSION="${{ steps.meta.outputs.tag }}"
           for target in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64"; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
@@ -81,10 +94,17 @@ jobs:
   release-container:
     name: Build & Cosign Multi-Arch GHCR Container
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: [release-binaries]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -119,7 +139,7 @@ jobs:
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ needs.release-binaries.outputs.tag }}
             COMMIT=${{ github.sha }}
             BUILD_DATE=${{ github.event.head_commit.timestamp }}
 
@@ -127,5 +147,8 @@ jobs:
         uses: sigstore/cosign-installer@v3
 
       - name: Sign container image digest (Keyless OIDC)
+        env:
+          IMAGE_REPO: ${{ github.repository }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          cosign sign --yes "ghcr.io/${{ github.repository }}@${{ steps.push.outputs.digest }}"
+          cosign sign --yes "ghcr.io/${IMAGE_REPO}@${IMAGE_DIGEST}"

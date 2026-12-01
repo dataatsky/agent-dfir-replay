@@ -26,6 +26,13 @@ export interface DFIRClientOptions {
   endpoint?: string;
   authToken?: string;
   serviceName?: string;
+  timeoutMs?: number;
+  dropOnError?: boolean;
+}
+
+export interface DFIRSpanStatus {
+  code: number;
+  message?: string;
 }
 
 export interface DFIRSpanInput {
@@ -36,13 +43,15 @@ export interface DFIRSpanInput {
   startTimeUnixNano?: bigint | string;
   endTimeUnixNano?: bigint | string;
   attributes?: Record<string, unknown>;
+  status?: DFIRSpanStatus;
 }
 
 export class DFIRClient {
+  droppedEvents: number;
   constructor(opts?: DFIRClientOptions);
   recordSnapshot(snapshot: Record<string, unknown>): Promise<string>;
   recordSpans(spans: DFIRSpanInput[]): Promise<number>;
-  recordMemoryWAL(entry: Record<string, unknown>): Promise<{ seq_id: number; wal_hash: string }>;
+  recordMemoryWAL(entry: Record<string, unknown>): Promise<{ seq_id: number; wal_hash: string } | null>;
 }
 
 export function withDFIRMiddleware<TReq extends Record<string, unknown>, TRes>(

@@ -11,6 +11,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -25,6 +26,7 @@ const embeddingDim = 64
 // VectorMemoryStore stores semantic embeddings in SQLite and automatically records every
 // INSERT/UPDATE mutation into the append-only MemoryWAL for forensic provenance tracking.
 type VectorMemoryStore struct {
+	mu  sync.Mutex
 	db  *sqlite.DB
 	wal *store.MemoryWAL
 }
@@ -80,6 +82,15 @@ func (v *VectorMemoryStore) Upsert(ctx context.Context, req MemoryWriteRequest) 
 
 	sc, _ := telemetry.FromContext(ctx)
 
+	vec := ComputeDeterministicEmbedding(req.Content)
+	vecBytes, err := json.Marshal(vec)
+	if err != nil {
+		return schema.MemoryWALRecord{}, err
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
 	// Check whether this memory_id already exists to classify INSERT vs UPDATE in the WAL.
 	existing, err := sqlite.QueryJSON[vectorRow](
 		v.db,
@@ -91,29 +102,6 @@ func (v *VectorMemoryStore) Upsert(ctx context.Context, req MemoryWriteRequest) 
 	op := schema.WALInsert
 	if len(existing) > 0 {
 		op = schema.WALUpdate
-	}
-
-	// Forensic Append-Only Write Hook: log to MemoryWAL BEFORE mutating live vector state.
-	walRec, err := v.wal.Append(store.WALAppendInput{
-		MemoryID:        req.MemoryID,
-		Operation:       op,
-		Timestamp:       req.Timestamp,
-		OriginTraceID:   sc.TraceID,
-		OriginSpanID:    sc.SpanID,
-		Principal:       sc.Principal,
-		SourceURI:       req.SourceURI,
-		DocumentVersion: req.DocumentVersion,
-		TrustLevel:      req.TrustLevel,
-		Content:         req.Content,
-	})
-	if err != nil {
-		return schema.MemoryWALRecord{}, fmt.Errorf("memory wal hook failed: %w", err)
-	}
-
-	vec := ComputeDeterministicEmbedding(req.Content)
-	vecBytes, err := json.Marshal(vec)
-	if err != nil {
-		return schema.MemoryWALRecord{}, err
 	}
 
 	stmt := fmt.Sprintf(`INSERT OR REPLACE INTO vector_memories (
@@ -129,6 +117,39 @@ func (v *VectorMemoryStore) Upsert(ctx context.Context, req MemoryWriteRequest) 
 	)
 	if err := v.db.Exec(stmt); err != nil {
 		return schema.MemoryWALRecord{}, err
+	}
+
+	// Forensic Append-Only Write Hook: record mutation in MemoryWAL; roll back DB row on WAL failure.
+	walRec, err := v.wal.Append(store.WALAppendInput{
+		MemoryID:        req.MemoryID,
+		Operation:       op,
+		Timestamp:       req.Timestamp,
+		OriginTraceID:   sc.TraceID,
+		OriginSpanID:    sc.SpanID,
+		Principal:       sc.Principal,
+		SourceURI:       req.SourceURI,
+		DocumentVersion: req.DocumentVersion,
+		TrustLevel:      req.TrustLevel,
+		Content:         req.Content,
+	})
+	if err != nil {
+		if len(existing) > 0 {
+			prev := existing[0]
+			_ = v.db.Exec(fmt.Sprintf(`INSERT OR REPLACE INTO vector_memories (
+				memory_id, content, source_uri, document_version, trust_level, embedding_json, updated_at
+			) VALUES (%s, %s, %s, %s, %s, %s, %s);`,
+				sqlite.Text(prev.MemoryID),
+				sqlite.Text(prev.Content),
+				sqlite.Text(prev.SourceURI),
+				sqlite.Text(prev.DocumentVersion),
+				sqlite.Text(prev.TrustLevel),
+				sqlite.Text(prev.EmbeddingJSON),
+				sqlite.Text(prev.UpdatedAt),
+			))
+		} else {
+			_ = v.db.Exec(fmt.Sprintf(`DELETE FROM vector_memories WHERE memory_id = %s;`, sqlite.Text(req.MemoryID)))
+		}
+		return schema.MemoryWALRecord{}, fmt.Errorf("memory wal hook failed: %w", err)
 	}
 	return walRec, nil
 }

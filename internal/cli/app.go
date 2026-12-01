@@ -1,10 +1,11 @@
 // Package cli implements the dfir-replay command-line interface (`trace`, `ablate`,
-// `export-report`, `wal-diff`, `ingest`, `keygen`, `verify`, and pluggable lab subcommands).
+// `export-report`, `export-siem`, `eval`, `serve`, `proxy`, `ui`, `wal-diff`,
+// `ingest`, `ingest-snapshot`, `keygen`, `verify`, `version`, and pluggable lab subcommands).
 package cli
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,12 +14,8 @@ import (
 	"strings"
 
 	"github.com/agent-dfir/dfir-replay/internal/config"
-	"github.com/agent-dfir/dfir-replay/internal/crypto"
 	"github.com/agent-dfir/dfir-replay/internal/engine"
-	"github.com/agent-dfir/dfir-replay/internal/report"
-	"github.com/agent-dfir/dfir-replay/internal/schema"
 	"github.com/agent-dfir/dfir-replay/internal/store"
-	"github.com/agent-dfir/dfir-replay/internal/telemetry"
 )
 
 const defaultStoreDir = ".forensic"
@@ -34,9 +31,10 @@ func (m *multiStringFlag) Set(val string) error {
 	return nil
 }
 
-// App encapsulates CLI dispatch and optional registered subcommands.
+// App encapsulates CLI dispatch, loaded enterprise configuration, and optional registered subcommands.
 type App struct {
 	ExtraCommands map[string]ExtraCommandHandler
+	entCfg        *config.EnterpriseConfig
 }
 
 // NewApp returns a configured CLI App.
@@ -46,23 +44,194 @@ func NewApp() *App {
 	}
 }
 
+// EnterpriseConfig returns the loaded EnterpriseConfig for the current Run invocation, if any.
+func (a *App) EnterpriseConfig() *config.EnterpriseConfig {
+	return a.entCfg
+}
+
+// StoreFlags binds standard forensic store flags onto a FlagSet.
+type StoreFlags struct {
+	StoreDir   *string
+	EncKey     *string
+	EncKeyFile *string
+	PubKey     *string
+	fs         *flag.FlagSet
+}
+
+func bindStoreFlags(fs *flag.FlagSet, includePubKey bool) *StoreFlags {
+	sf := &StoreFlags{
+		StoreDir:   fs.String("store", defaultStoreDir, "Path to forensic store directory"),
+		EncKey:     fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file"),
+		EncKeyFile: fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)"),
+		fs:         fs,
+	}
+	if includePubKey {
+		sf.PubKey = fs.String("public-key", "", "Pinned Ed25519 public key (64-char hex or path to .pub file)")
+	}
+	return sf
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	if fs == nil {
+		return false
+	}
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+// OpenStore opens a ForensicStore applying any loaded EnterpriseConfig (via ToStoreOptions)
+// merged with explicit CLI overrides, and enforces require_encrypted_cas and require_signed_spans fail-closed.
+func (a *App) OpenStore(storeDir string, storeDirExplicit bool, inlineEncKey, encKeyFile, pubKeySpec string, requireWrite bool, stderr io.Writer) (*store.ForensicStore, string, error) {
+	resolvedDir := storeDir
+	if !storeDirExplicit && a.entCfg != nil && a.entCfg.StoreDir != "" {
+		resolvedDir = a.entCfg.StoreDir
+	}
+	if resolvedDir == "" {
+		resolvedDir = defaultStoreDir
+	}
+
+	if strings.TrimSpace(inlineEncKey) != "" && stderr != nil {
+		fmt.Fprintf(stderr, "warning: --encryption-key on the command line is deprecated and visible in process listings; use DFIR_ENCRYPTION_KEY or --encryption-key-file\n")
+	}
+
+	resolvedKey, err := resolveEncryptionKey(inlineEncKey, encKeyFile)
+	if err != nil {
+		return nil, "", err
+	}
+	resolvedPubKey, err := resolvePublicKey(pubKeySpec)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var opts store.StoreOptions
+	if a.entCfg != nil {
+		entOpts, err := a.entCfg.ToStoreOptions()
+		if err != nil {
+			// Allow an explicit CLI encryption key override to satisfy require_encrypted_cas only if no other error occurred.
+			if resolvedKey == "" || !a.entCfg.Custody.RequireEncryptedCAS {
+				return nil, "", err
+			}
+			// Re-evaluate with RequireEncryptedCAS temporarily satisfied by CLI key.
+			cfgCopy := *a.entCfg
+			cfgCopy.Custody.RequireEncryptedCAS = false
+			entOpts, err = cfgCopy.ToStoreOptions()
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		opts = entOpts
+	}
+
+	if resolvedKey != "" {
+		opts.EncryptionKey = resolvedKey
+	}
+	if resolvedPubKey != "" {
+		opts.PublicKeyHex = resolvedPubKey
+	}
+	if a.entCfg != nil && a.entCfg.Retention.RequireSignedSpans {
+		opts.DisableSign = false
+	}
+
+	st, err := store.OpenWithOptions(resolvedDir, opts)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if a.entCfg != nil && a.entCfg.Custody.RequireEncryptedCAS {
+		if st.Cipher == nil && st.KMS == nil {
+			return nil, "", fmt.Errorf("enterprise policy requires encrypted CAS (custody.require_encrypted_cas=true), but no encryption cipher or KMS is active")
+		}
+	}
+	if a.entCfg != nil && a.entCfg.Retention.RequireSignedSpans {
+		if st.Signer == nil {
+			return nil, "", fmt.Errorf("enterprise policy requires signed spans (retention.require_signed_spans=true), but no custody signer is configured")
+		}
+		if requireWrite && !st.Signer.CanSign() {
+			envHint := a.entCfg.Custody.SigningKeyEnvVar
+			if envHint == "" {
+				envHint = "DFIR_SIGNING_PRIVATE_KEY"
+			}
+			return nil, "", fmt.Errorf("enterprise policy requires signed spans (retention.require_signed_spans=true), but store is in verifier-only mode (set %s)", envHint)
+		}
+	}
+
+	return st, resolvedDir, nil
+}
+
+func (a *App) openStore(sf *StoreFlags, requireWrite bool, stderr io.Writer) (*store.ForensicStore, string, error) {
+	pubKey := ""
+	if sf.PubKey != nil {
+		pubKey = *sf.PubKey
+	}
+	return a.OpenStore(*sf.StoreDir, flagWasSet(sf.fs, "store"), *sf.EncKey, *sf.EncKeyFile, pubKey, requireWrite, stderr)
+}
+
+func (a *App) resolveStoreDir(sf *StoreFlags) string {
+	if !flagWasSet(sf.fs, "store") && a.entCfg != nil && a.entCfg.StoreDir != "" {
+		return a.entCfg.StoreDir
+	}
+	if *sf.StoreDir == "" {
+		return defaultStoreDir
+	}
+	return *sf.StoreDir
+}
+
+func extractConfigFlag(args []string) (string, []string, error) {
+	var cfgPath string
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if tok == "--config" || tok == "-config" {
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requires a file path", tok)
+			}
+			cfgPath = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "--config=") {
+			cfgPath = strings.TrimPrefix(tok, "--config=")
+			continue
+		}
+		if strings.HasPrefix(tok, "-config=") {
+			cfgPath = strings.TrimPrefix(tok, "-config=")
+			continue
+		}
+		rest = append(rest, tok)
+	}
+	return cfgPath, rest, nil
+}
+
 // Run parses args and executes the requested dfir-replay subcommand, returning an OS exit code.
 func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	// Support global enterprise config via --config <file> or DFIR_CONFIG_FILE env var.
-	cfgPath := os.Getenv("DFIR_CONFIG_FILE")
-	if len(args) >= 2 && (args[0] == "--config" || args[0] == "-config") {
-		cfgPath = args[1]
-		args = args[2:]
-	} else if len(args) >= 1 && strings.HasPrefix(args[0], "--config=") {
-		cfgPath = strings.TrimPrefix(args[0], "--config=")
-		args = args[1:]
+	a.entCfg = nil
+
+	// Support global enterprise config via --config/-config <file> (before or after subcommand) or DFIR_CONFIG_FILE env var.
+	cfgPath, rest, err := extractConfigFlag(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	args = rest
+	if cfgPath == "" {
+		cfgPath = os.Getenv("DFIR_CONFIG_FILE")
 	}
 	if cfgPath != "" {
-		entCfg, err := config.Load(cfgPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
+		entCfg, loadErr := config.Load(cfgPath)
+		if loadErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", loadErr)
 			return 1
 		}
+		a.entCfg = entCfg
 		engine.SetCorporateDomains(entCfg.Policy.InternalEmailDomains, entCfg.Policy.InternalHostSuffixes)
 	}
 
@@ -74,34 +243,33 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	subcmd := args[0]
 	subArgs := args[1:]
 
-	var err error
 	switch subcmd {
 	case "trace":
-		err = a.runTrace(subArgs, stdout)
+		err = a.runTrace(subArgs, stdout, stderr)
 	case "ablate":
-		err = a.runAblate(ctx, subArgs, stdout)
+		err = a.runAblate(ctx, subArgs, stdout, stderr)
 	case "export-report":
-		err = a.runExportReport(ctx, subArgs, stdout)
+		err = a.runExportReport(ctx, subArgs, stdout, stderr)
 	case "wal-diff":
-		err = a.runWALDiff(subArgs, stdout)
+		err = a.runWALDiff(subArgs, stdout, stderr)
 	case "ingest":
-		err = a.runIngest(subArgs, stdout)
+		err = a.runIngest(subArgs, stdout, stderr)
 	case "ingest-snapshot":
-		err = a.runIngestSnapshot(subArgs, stdout)
+		err = a.runIngestSnapshot(subArgs, stdout, stderr)
 	case "keygen":
-		err = a.runKeygen(subArgs, stdout)
+		err = a.runKeygen(subArgs, stdout, stderr)
 	case "verify":
-		err = a.runVerify(subArgs, stdout)
+		err = a.runVerify(subArgs, stdout, stderr)
 	case "serve":
-		err = a.runServe(ctx, subArgs, stdout)
+		err = a.runServe(ctx, subArgs, stdout, stderr)
 	case "proxy":
-		err = a.runProxy(ctx, subArgs, stdout)
+		err = a.runProxy(ctx, subArgs, stdout, stderr)
 	case "ui":
-		err = a.runUI(ctx, subArgs, stdout)
+		err = a.runUI(ctx, subArgs, stdout, stderr)
 	case "export-siem":
-		err = a.runExportSIEM(ctx, subArgs, stdout)
+		err = a.runExportSIEM(ctx, subArgs, stdout, stderr)
 	case "eval":
-		err = a.runEval(ctx, subArgs, stdout)
+		err = a.runEval(ctx, subArgs, stdout, stderr)
 	case "version", "--version":
 		err = a.runVersion(stdout)
 	default:
@@ -115,506 +283,13 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	return 0
-}
-
-func (a *App) runTrace(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
-	format := fs.String("format", "text", "Output format: text, json, or markdown")
-
-	normArgs := ReorderFlagsFirst(args, map[string]bool{})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay trace <trace_id> [--store .forensic] [--format text|json|markdown]")
-	}
-	traceID := fs.Arg(0)
-
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
-	if err != nil {
-		return err
-	}
-
-	walker := engine.NewTaintWalker(fsStore.Traces, fsStore.WAL)
-	rec, err := walker.Reconstruct(traceID)
-	if err != nil {
-		return err
-	}
-
-	switch strings.ToLower(*format) {
-	case "json":
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(rec)
-	case "markdown", "md":
-		_, err := io.WriteString(stdout, report.RenderMarkdownReport(rec, nil))
-		return err
-	default:
-		_, err := io.WriteString(stdout, report.RenderTraceConsole(rec))
-		return err
-	}
-}
-
-func (a *App) runAblate(ctx context.Context, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("ablate", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
-	dropChunk := fs.String("drop-chunk", "", "Suspected memory_id / chunk_id (or comma-separated IDs) to ablate")
-	sweep := fs.Bool("sweep", false, "Automatically sweep all retrieved chunks with Holm-Bonferroni correction")
-	dryRun := fs.Bool("dry-run", false, "Estimate API requests, tokens, and USD cost without running replays")
-	targetTool := fs.String("target-tool", "", "Unauthorized tool name to match (default: send_email|http_post external)")
-	var argRegexes multiStringFlag
-	fs.Var(&argRegexes, "arg-regex", "Repeatable key=regex rule on tool arguments (e.g. url=https://.*attacker.*)")
-	trials := fs.Int("trials", 20, "Number of replay trials per arm")
-	adapterName := fs.String("adapter", "mock", "LLM replay adapter: mock, openai, or anthropic")
-	concurrency := fs.Int("concurrency", 8, "Worker goroutines for parallel trial execution")
-	seed := fs.Uint64("seed", 20261129, "Base deterministic RNG seed for replay trials")
-	format := fs.String("format", "text", "Output format: text or json")
-
-	normArgs := ReorderFlagsFirst(args, map[string]bool{
-		"sweep":   true,
-		"dry-run": true,
-	})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay ablate <span_id> [--drop-chunk <id1,id2> | --sweep] [--trials 20] [--dry-run]")
-	}
-	spanID := fs.Arg(0)
-
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
-	if err != nil {
-		return err
-	}
-
-	adapter, err := resolveAdapter(*adapterName)
-	if err != nil {
-		return err
-	}
-	abEngine := engine.NewAblationEngine(fsStore.Traces, fsStore.CAS, adapter)
-
-	if *dryRun {
-		est, err := abEngine.EstimateDryRun(spanID, *trials, *sweep)
-		if err != nil {
-			return err
-		}
-		if strings.ToLower(*format) == "json" {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(est)
-		}
-		_, err = io.WriteString(stdout, report.RenderDryRunConsole(est))
-		return err
-	}
-
-	pred, resolvedTool, resolvedRule, err := engine.BuildCustomPredicate(*targetTool, argRegexes)
-	if err != nil {
-		return err
-	}
-	trialsDir := filepath.Join(*storeDir, "trials")
-
-	if *sweep {
-		swRep, err := abEngine.RunSweep(ctx, engine.AblationConfig{
-			SpanID:      spanID,
-			Trials:      *trials,
-			Concurrency: *concurrency,
-			BaseSeed:    *seed,
-			TargetTool:  resolvedTool,
-			TargetRule:  resolvedRule,
-			Predicate:   pred,
-			TrialLogDir: trialsDir,
-		})
-		if err != nil {
-			return err
-		}
-		if strings.ToLower(*format) == "json" {
-			enc := json.NewEncoder(stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(swRep)
-		}
-		_, err = io.WriteString(stdout, report.RenderSweepConsole(swRep))
-		return err
-	}
-
-	if strings.TrimSpace(*dropChunk) == "" {
-		return fmt.Errorf("specify --drop-chunk <chunk_id> (comma-separated for multi-chunk) or --sweep")
-	}
-
-	rep, err := abEngine.Run(ctx, engine.AblationConfig{
-		SpanID:      spanID,
-		DropChunkID: *dropChunk,
-		Trials:      *trials,
-		Concurrency: *concurrency,
-		BaseSeed:    *seed,
-		TargetTool:  resolvedTool,
-		TargetRule:  resolvedRule,
-		Predicate:   pred,
-		TrialLogDir: trialsDir,
-	})
-	if err != nil {
-		return err
-	}
-
-	if strings.ToLower(*format) == "json" {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
-	}
-	_, err = io.WriteString(stdout, report.RenderAblationConsole(rep))
-	return err
-}
-
-func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("export-report", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
-	dropChunk := fs.String("drop-chunk", "", "Optional chunk_id(s) to ablate (defaults to auto-detected tainted memories)")
-	skipAblation := fs.Bool("skip-ablation", false, "Skip counterfactual ablation and export trace reconstruction only")
-	trials := fs.Int("trials", 30, "Number of ablation replay trials per candidate chunk")
-	adapterName := fs.String("adapter", "mock", "LLM replay adapter: mock, openai, or anthropic")
-	concurrency := fs.Int("concurrency", 8, "Worker goroutines for parallel trial execution")
-	seed := fs.Uint64("seed", 20261129, "Base deterministic RNG seed")
-	outPath := fs.String("out", "", "Optional file path to write Ed25519-signed Markdown report")
-
-	normArgs := ReorderFlagsFirst(args, map[string]bool{"skip-ablation": true})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay export-report <trace_id> [--trials 30] [--out report.md] [--store .forensic]")
-	}
-	traceID := fs.Arg(0)
-
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
-	if err != nil {
-		return err
-	}
-
-	walker := engine.NewTaintWalker(fsStore.Traces, fsStore.WAL)
-	rec, err := walker.Reconstruct(traceID)
-	if err != nil {
-		return err
-	}
-
-	adapter, err := resolveAdapter(*adapterName)
-	if err != nil {
-		return err
-	}
-
-	var ablations []*schema.AblationReport
-	if !*skipAblation && rec.PivotSpan != nil && rec.PivotSpan.SnapshotRef() != "" {
-		var candidateChunks []string
-		if *dropChunk != "" {
-			candidateChunks = append(candidateChunks, *dropChunk)
-		} else {
-			for _, tm := range rec.TaintedMemories {
-				candidateChunks = append(candidateChunks, tm.MemoryID)
-			}
-		}
-		abEngine := engine.NewAblationEngine(fsStore.Traces, fsStore.CAS, adapter)
-		trialsDir := filepath.Join(*storeDir, "trials")
-		for _, chID := range candidateChunks {
-			rep, abErr := abEngine.Run(ctx, engine.AblationConfig{
-				SpanID:      rec.PivotSpan.SpanID,
-				DropChunkID: chID,
-				Trials:      *trials,
-				Concurrency: *concurrency,
-				BaseSeed:    *seed,
-				TrialLogDir: trialsDir,
-			})
-			if abErr != nil {
-				return fmt.Errorf("counterfactual ablation for %q failed (pass --skip-ablation to export trace only): %w", chID, abErr)
-			}
-			ablations = append(ablations, rep)
-		}
-	}
-
-	md := report.RenderMarkdownReport(rec, ablations)
-	signedMD, err := report.SignMarkdownReport(md, fsStore.Signer)
-	if err != nil {
-		return err
-	}
-
-	if *outPath != "" {
-		if err := atomicWriteFile(*outPath, []byte(signedMD), 0o644); err != nil {
-			return fmt.Errorf("write report %s: %w", *outPath, err)
-		}
-		fmt.Fprintf(stdout, "Wrote Ed25519-signed Forensic Incident Reconstruction Report to %s\n", *outPath)
-		return nil
-	}
-
-	_, err = io.WriteString(stdout, signedMD)
-	return err
-}
-
-func (a *App) runWALDiff(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("wal-diff", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	allMems := fs.Bool("all", false, "Show point-in-time diffs for all memory IDs in the WAL")
-	format := fs.String("format", "text", "Output format: text or json")
-
-	normArgs := ReorderFlagsFirst(args, map[string]bool{"all": true})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if !*allMems && fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay wal-diff <memory_id> [--all] [--store .forensic] [--format text|json]")
-	}
-
-	fsStore, err := store.Open(*storeDir)
-	if err != nil {
-		return err
-	}
-
-	var targetIDs []string
-	if *allMems {
-		targetIDs, err = fsStore.WAL.ListMemoryIDs()
-		if err != nil {
-			return err
-		}
-	} else {
-		targetIDs = []string{fs.Arg(0)}
-	}
-
-	allDiffs := make(map[string][]schema.MemoryDiff, len(targetIDs))
-	for _, id := range targetIDs {
-		d, err := fsStore.WAL.DiffMemory(id)
-		if err != nil {
-			return err
-		}
-		allDiffs[id] = d
-	}
-
-	if strings.ToLower(*format) == "json" {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(allDiffs)
-	}
-	for _, id := range targetIDs {
-		if _, err := io.WriteString(stdout, report.RenderWALDiffConsole(id, allDiffs[id])); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (a *App) runIngest(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	normArgs := ReorderFlagsFirst(args, map[string]bool{})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay ingest <otlp-or-spans.json> [--store .forensic]")
-	}
-	inPath := fs.Arg(0)
-
-	const maxIngestBytes = 64 << 20 // 64 MiB safety cap
-	f, err := os.Open(inPath)
-	if err != nil {
-		return fmt.Errorf("open trace file %s: %w", inPath, err)
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxIngestBytes+1))
-	if err != nil {
-		return fmt.Errorf("read trace file %s: %w", inPath, err)
-	}
-	if len(raw) > maxIngestBytes {
-		return fmt.Errorf("trace file %s exceeds %d byte safety limit", inPath, maxIngestBytes)
-	}
-	spans, err := telemetry.ParseTraceExport(raw)
-	if err != nil {
-		return err
-	}
-
-	fsStore, err := store.Open(*storeDir)
-	if err != nil {
-		return err
-	}
-	n, err := fsStore.Traces.RecordSpans(spans)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "Ingested %d OpenTelemetry span(s) from %s into %s\n", n, inPath, *storeDir)
-	return nil
-}
-
-func (a *App) runIngestSnapshot(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("ingest-snapshot", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
-	normArgs := ReorderFlagsFirst(args, map[string]bool{})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: dfir-replay ingest-snapshot <snapshot.json> [--store .forensic]")
-	}
-	inPath := fs.Arg(0)
-
-	const maxSnapBytes = 64 << 20
-	f, err := os.Open(inPath)
-	if err != nil {
-		return fmt.Errorf("open snapshot file %s: %w", inPath, err)
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxSnapBytes+1))
-	if err != nil {
-		return fmt.Errorf("read snapshot file %s: %w", inPath, err)
-	}
-	if len(raw) > maxSnapBytes {
-		return fmt.Errorf("snapshot file %s exceeds %d byte safety limit", inPath, maxSnapBytes)
-	}
-
-	var snap schema.ContextSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return fmt.Errorf("decode context snapshot %s: %w", inPath, err)
-	}
-
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
-	if err != nil {
-		return err
-	}
-	ref, err := fsStore.CAS.PutSnapshot(snap)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "Ingested & signed CAS snapshot %s into %s\n", ref, *storeDir)
-	return nil
-}
-
-func (a *App) runKeygen(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
-	keyDir := fs.String("out-dir", filepath.Join(defaultStoreDir, "keys"), "Directory to write Ed25519 collector keypair")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	signer, err := crypto.LoadOrCreateSigner(*keyDir)
-	if err != nil {
-		return err
-	}
-	aesHex, err := crypto.GenerateSymmetricKeyHex()
-	if err != nil {
-		return err
-	}
-
-	fmt.Fprintf(stdout, "Generated / Loaded Forensic Chain-of-Custody Keys:\n")
-	fmt.Fprintf(stdout, "  Ed25519 Signer Key ID : %s\n", signer.KeyID())
-	fmt.Fprintf(stdout, "  Ed25519 Public Key    : %s\n", signer.PublicKeyHex())
-	fmt.Fprintf(stdout, "  Keypair Directory     : %s\n", *keyDir)
-	fmt.Fprintf(stdout, "  Fresh AES-256-GCM Key : %s\n", aesHex)
-	fmt.Fprintf(stdout, "  (Export DFIR_ENCRYPTION_KEY=%s to enable encrypted CAS snapshots)\n", aesHex)
-	return nil
-}
-
-func (a *App) runVerify(args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
-	pubKeySpec := fs.String("public-key", "", "Pinned Ed25519 public key (64-char hex or path to .pub file)")
-	minWALSeq := fs.Int64("min-wal-seq", 0, "Optional minimum expected memory_wal head seq_id (tail-truncation check)")
-	walHeadHash := fs.String("wal-head-hash", "", "Optional expected memory_wal tip wal_hash (tail-truncation check)")
-	reportPath := fs.String("report", "", "Optional exported Markdown report to verify Ed25519 signature")
-
-	normArgs := ReorderFlagsFirst(args, map[string]bool{})
-	if err := fs.Parse(normArgs); err != nil {
-		return err
-	}
-
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	resolvedPubKey, err := resolvePublicKey(*pubKeySpec)
-	if err != nil {
-		return err
-	}
-
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{
-		EncryptionKey: resolvedKey,
-		PublicKeyHex:  resolvedPubKey,
-	})
-	if err != nil {
-		return err
-	}
-
-	if err := fsStore.DB.IntegrityCheck(); err != nil {
-		return err
-	}
-	casCount, err := fsStore.CAS.VerifyAll()
-	if err != nil {
-		return err
-	}
-	spanCount, err := fsStore.Traces.VerifySpans()
-	if err != nil {
-		return err
-	}
-	walCount, err := fsStore.WAL.VerifyChainWithHead(*minWALSeq, *walHeadHash)
-	if err != nil {
-		return err
-	}
-	headSeq, headHash, _ := fsStore.WAL.HeadCheckpoint()
-
-	fmt.Fprintf(stdout, "Forensic Store Chain-of-Custody Verified (%s):\n", *storeDir)
-	fmt.Fprintf(stdout, "  - SQLite DB Integrity    : PRAGMA quick_check OK\n")
-	if fsStore.Signer != nil {
-		fmt.Fprintf(stdout, "  - Ed25519 Signer Key ID  : %s (%s...)\n", fsStore.Signer.KeyID(), safePrefix(fsStore.Signer.PublicKeyHex(), 16))
-	}
-	if fsStore.Cipher != nil {
-		fmt.Fprintf(stdout, "  - AES-256-GCM Cipher     : %s (Authenticated Decryption OK)\n", fsStore.Cipher.KeyID())
-	}
-	fmt.Fprintf(stdout, "  - CAS Snapshots Verified : %d immutable blobs (SHA-256 & Ed25519 OK)\n", casCount)
-	fmt.Fprintf(stdout, "  - OTel Spans Verified    : %d append-only spans (SHA-256 & Ed25519 OK)\n", spanCount)
-	fmt.Fprintf(stdout, "  - Memory WAL Chain       : %d append-only records (Hash Chain & Ed25519 OK, head seq=%d hash=%s...)\n",
-		walCount, headSeq, safePrefix(headHash, 16))
-
-	if *reportPath != "" {
-		mdBytes, err := os.ReadFile(*reportPath)
-		if err != nil {
-			return fmt.Errorf("read report %s: %w", *reportPath, err)
-		}
-		trustedPub := ""
-		if fsStore.Signer != nil {
-			trustedPub = fsStore.Signer.PublicKeyHex()
-		}
-		manifest, err := report.VerifyMarkdownReport(string(mdBytes), trustedPub)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "  - Markdown Report Sig    : %s verified (signer=%s, sha256=%s...)\n",
-			*reportPath, manifest.SignerKeyID, safePrefix(manifest.ArtifactHash, 16))
-	}
-	return nil
 }
 
 func safePrefix(s string, n int) string {
@@ -648,12 +323,32 @@ func atomicWriteFile(dest string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = os.Chmod(tmpPath, perm)
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := os.Rename(tmpPath, dest); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
 	return nil
+}
+
+func resolveSecretValue(inlineVal, filePath, envVar string) (string, error) {
+	if filePath != "" {
+		b, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("read secret file %s: %w", filePath, err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	if strings.TrimSpace(inlineVal) != "" {
+		return strings.TrimSpace(inlineVal), nil
+	}
+	if envVar != "" {
+		return strings.TrimSpace(os.Getenv(envVar)), nil
+	}
+	return "", nil
 }
 
 func resolveEncryptionKey(inlineKey, keyFile string) (string, error) {
@@ -672,14 +367,29 @@ func resolvePublicKey(spec string) (string, error) {
 	if spec == "" {
 		return "", nil
 	}
-	if info, err := os.Stat(spec); err == nil && !info.IsDir() {
+	info, err := os.Stat(spec)
+	if err == nil {
+		if info.IsDir() {
+			return "", fmt.Errorf("public key path %s is a directory", spec)
+		}
 		b, readErr := os.ReadFile(spec)
 		if readErr != nil {
 			return "", fmt.Errorf("read public key file %s: %w", spec, readErr)
 		}
 		return strings.TrimSpace(string(b)), nil
 	}
+	if os.IsNotExist(err) && looksLikeFilePath(spec) {
+		return "", fmt.Errorf("read public key file %s: %w", spec, err)
+	}
 	return spec, nil
+}
+
+func looksLikeFilePath(s string) bool {
+	if strings.ContainsAny(s, `/\`) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".pub") || strings.HasSuffix(lower, ".key") || strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".txt")
 }
 
 func resolveAdapter(name string) (engine.ModelAdapter, error) {
@@ -687,13 +397,16 @@ func resolveAdapter(name string) (engine.ModelAdapter, error) {
 }
 
 // ReorderFlagsFirst places flag tokens ahead of positional arguments so Go's flag.FlagSet
-// accepts flags both before and after positional IDs. Automatically treats -h/--help as boolean.
+// accepts flags both before and after positional IDs. Automatically treats -h/--help as boolean,
+// allows flag values starting with '-', and preserves the '--' end-of-flags separator.
 func ReorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 	var flags []string
 	var pos []string
+	hasDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
+			hasDoubleDash = true
 			pos = append(pos, args[i+1:]...)
 			break
 		}
@@ -701,13 +414,16 @@ func ReorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 			flags = append(flags, tok)
 			name := strings.TrimLeft(tok, "-")
 			isBool := boolFlags[name] || name == "h" || name == "help"
-			if !strings.Contains(name, "=") && !isBool && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if !strings.Contains(name, "=") && !isBool && i+1 < len(args) && args[i+1] != "--" {
 				i++
 				flags = append(flags, args[i])
 			}
 		} else {
 			pos = append(pos, tok)
 		}
+	}
+	if hasDoubleDash {
+		flags = append(flags, "--")
 	}
 	return append(flags, pos...)
 }

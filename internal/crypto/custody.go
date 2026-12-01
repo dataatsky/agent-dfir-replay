@@ -172,15 +172,24 @@ func (e *EnvelopeCipher) Decrypt(envelopeBytes []byte, expectedPlaintextSHA256 s
 	if err != nil {
 		return nil, err
 	}
+	if len(dekNonce) != kekGCM.NonceSize() {
+		return nil, fmt.Errorf("%w: invalid wrapped_dek_nonce length %d (expected %d)", ErrDecryptionFailed, len(dekNonce), kekGCM.NonceSize())
+	}
 	dek, err := kekGCM.Open(nil, dekNonce, wrappedDEK, aad)
 	if err != nil {
 		return nil, fmt.Errorf("%w: unwrap dek failed (%w)", ErrDecryptionFailed, err)
 	}
 	defer clear(dek) // Zeroize unwrapped DEK from heap memory after decryption
+	if len(dek) != 32 {
+		return nil, fmt.Errorf("%w: invalid unwrapped dek length %d (expected 32)", ErrDecryptionFailed, len(dek))
+	}
 
 	dataGCM, err := newGCM(dek)
 	if err != nil {
 		return nil, err
+	}
+	if len(dataNonce) != dataGCM.NonceSize() {
+		return nil, fmt.Errorf("%w: invalid data_nonce length %d (expected %d)", ErrDecryptionFailed, len(dataNonce), dataGCM.NonceSize())
 	}
 	plaintext, err := dataGCM.Open(nil, dataNonce, ciphertext, aad)
 	if err != nil {
@@ -375,13 +384,17 @@ func VerifyDetachedString(compactSig, artifactKind, artifactSHA256, expectedPubH
 	if len(parts) != 3 {
 		return fmt.Errorf("%w: malformed compact signature", ErrInvalidSignature)
 	}
-	pubHex, sigB64 := parts[1], parts[2]
+	keyID, pubHex, sigB64 := parts[0], parts[1], parts[2]
 	if expectedPubHex != "" && !strings.EqualFold(pubHex, expectedPubHex) {
 		return fmt.Errorf("%w: public key mismatch (got %s, expected %s)", ErrInvalidSignature, pubHex, expectedPubHex)
 	}
 	pubBytes, err := hex.DecodeString(pubHex)
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: invalid public key", ErrInvalidSignature)
+	}
+	expectedKeyID := deriveEd25519KeyID(pubBytes)
+	if keyID != expectedKeyID {
+		return fmt.Errorf("%w: signer key_id mismatch (got %s, expected %s)", ErrInvalidSignature, keyID, expectedKeyID)
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(sigB64)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
@@ -396,6 +409,9 @@ func VerifyDetachedString(compactSig, artifactKind, artifactSHA256, expectedPubH
 
 // VerifyManifest verifies a SignatureManifest and checks expectedHash (and optional trustedPubHex).
 func VerifyManifest(m SignatureManifest, expectedKind, expectedHash, trustedPubHex string) error {
+	if m.Schema != "dfir.sig.ed25519.v1" {
+		return fmt.Errorf("%w: unsupported signature schema %q", ErrInvalidSignature, m.Schema)
+	}
 	if m.ArtifactKind != expectedKind || m.ArtifactHash != expectedHash {
 		return fmt.Errorf("%w: manifest target mismatch", ErrInvalidSignature)
 	}
@@ -406,6 +422,10 @@ func VerifyManifest(m SignatureManifest, expectedKind, expectedHash, trustedPubH
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: bad public key in manifest", ErrInvalidSignature)
 	}
+	expectedKeyID := deriveEd25519KeyID(pubBytes)
+	if m.SignerKeyID != expectedKeyID {
+		return fmt.Errorf("%w: manifest signer_key_id mismatch (got %s, expected %s)", ErrInvalidSignature, m.SignerKeyID, expectedKeyID)
+	}
 	sigBytes, err := base64.StdEncoding.DecodeString(m.SignatureB64)
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
 		return fmt.Errorf("%w: bad signature in manifest", ErrInvalidSignature)
@@ -415,6 +435,11 @@ func VerifyManifest(m SignatureManifest, expectedKind, expectedHash, trustedPubH
 		return ErrInvalidSignature
 	}
 	return nil
+}
+
+func deriveEd25519KeyID(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return "ed25519-" + hex.EncodeToString(sum[:6])
 }
 
 func canonicalSignPayload(kind, sha256Hex string) []byte {

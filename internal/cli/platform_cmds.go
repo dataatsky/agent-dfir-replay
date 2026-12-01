@@ -25,34 +25,33 @@ func (a *App) runVersion(stdout io.Writer) error {
 	return nil
 }
 
-func (a *App) runServe(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	listen := fs.String("listen", "127.0.0.1:4318", "HTTP listen address for OTLP/JSON collector")
-	authToken := fs.String("auth-token", "", "Optional Bearer auth token (falls back to DFIR_INGEST_TOKEN)")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
+	authToken := fs.String("auth-token", "", "Deprecated: prefer DFIR_INGEST_TOKEN or --auth-token-file")
+	authTokenFile := fs.String("auth-token-file", "", "Path to file containing Bearer auth token")
 
 	if err := fs.Parse(ReorderFlagsFirst(args, map[string]bool{})); err != nil {
 		return err
 	}
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
+	st, resolvedStoreDir, err := a.openStore(sf, true, stderr)
 	if err != nil {
 		return err
 	}
-	st, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	if strings.TrimSpace(*authToken) != "" {
+		fmt.Fprintf(stderr, "warning: --auth-token on the command line is deprecated and visible in process listings; use DFIR_INGEST_TOKEN or --auth-token-file\n")
+	}
+	tok, err := resolveSecretValue(*authToken, *authTokenFile, "DFIR_INGEST_TOKEN")
 	if err != nil {
 		return err
-	}
-	tok := *authToken
-	if tok == "" {
-		tok = os.Getenv("DFIR_INGEST_TOKEN")
 	}
 	srv := server.NewOTLPServer(st, server.OTLPServerConfig{
 		ListenAddr: *listen,
 		AuthToken:  tok,
 	})
-	fmt.Fprintf(stdout, "dfir-replay OTLP/HTTP collector listening on http://%s (store=%s)\n", *listen, *storeDir)
+	fmt.Fprintf(stdout, "dfir-replay OTLP/HTTP collector listening on http://%s (store=%s)\n", *listen, resolvedStoreDir)
 	fmt.Fprintf(stdout, "  POST /v1/traces      (OTLP/JSON spans)\n")
 	fmt.Fprintf(stdout, "  POST /v1/snapshots   (dfir.cas.v1 snapshots)\n")
 	fmt.Fprintf(stdout, "  POST /v1/memory-wal  (append-only memory WAL)\n")
@@ -60,15 +59,14 @@ func (a *App) runServe(ctx context.Context, args []string, stdout io.Writer) err
 	return srv.ListenAndServe(ctx)
 }
 
-func (a *App) runProxy(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address for transparent proxy")
 	upstream := fs.String("upstream", "", "Upstream LLM API or MCP server base URL (required)")
 	mode := fs.String("mode", "auto", "Protocol capture mode: auto, llm, or mcp")
 	agentName := fs.String("agent", "dfir-transparent-proxy", "Agent label attached to captured spans")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
 
 	if err := fs.Parse(ReorderFlagsFirst(args, map[string]bool{})); err != nil {
 		return err
@@ -76,43 +74,35 @@ func (a *App) runProxy(ctx context.Context, args []string, stdout io.Writer) err
 	if strings.TrimSpace(*upstream) == "" {
 		return fmt.Errorf("usage: dfir-replay proxy --upstream https://api.openai.com [--listen 127.0.0.1:8090] [--mode auto|llm|mcp] [--store .forensic]")
 	}
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	st, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	st, resolvedStoreDir, err := a.openStore(sf, true, stderr)
 	if err != nil {
 		return err
 	}
 	proxy, err := server.NewForensicProxy(st, server.ProxyConfig{
-		ListenAddr:  *listen,
-		UpstreamURL: *upstream,
-		Mode:        *mode,
-		AgentName:   *agentName,
+		ListenAddr:       *listen,
+		UpstreamURL:      *upstream,
+		Mode:             *mode,
+		AgentName:        *agentName,
+		TraceStateSecret: a.entCfg.TraceStateHMACSecret(),
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "dfir-replay transparent proxy listening on http://%s -> %s (mode=%s, store=%s)\n", *listen, *upstream, *mode, *storeDir)
+	fmt.Fprintf(stdout, "dfir-replay transparent proxy listening on http://%s -> %s (mode=%s, store=%s)\n", *listen, *upstream, *mode, resolvedStoreDir)
 	return proxy.ListenAndServe(ctx)
 }
 
-func (a *App) runUI(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runUI(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	listen := fs.String("listen", "127.0.0.1:8080", "HTTP listen address for Web Case Explorer UI")
 	adapter := fs.String("adapter", "mock", "Default model adapter for live browser ablations")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
 
 	if err := fs.Parse(ReorderFlagsFirst(args, map[string]bool{})); err != nil {
 		return err
 	}
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	st, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	st, resolvedStoreDir, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}
@@ -120,22 +110,22 @@ func (a *App) runUI(ctx context.Context, args []string, stdout io.Writer) error 
 		ListenAddr:     *listen,
 		DefaultAdapter: *adapter,
 	})
-	fmt.Fprintf(stdout, "dfir-replay Forensic Case Explorer UI listening on http://%s (store=%s)\n", *listen, *storeDir)
+	fmt.Fprintf(stdout, "dfir-replay Forensic Case Explorer UI listening on http://%s (store=%s)\n", *listen, resolvedStoreDir)
 	return srv.ListenAndServe(ctx)
 }
 
-func (a *App) runExportSIEM(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runExportSIEM(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("export-siem", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	format := fs.String("format", "ocsf", "Export format: ocsf, cef, or sarif")
 	outPath := fs.String("out", "", "Optional output file path (defaults to stdout)")
 	dropChunk := fs.String("drop-chunk", "", "Optional chunk ID to include counterfactual ablation proof")
 	trials := fs.Int("trials", 20, "Trials per arm when --drop-chunk is set")
 	adapterName := fs.String("adapter", "mock", "Model adapter when --drop-chunk is set")
 	webhook := fs.String("webhook", "", "Optional SIEM HTTP collector URL to push findings directly")
-	authHdr := fs.String("webhook-auth", "", "Optional Authorization header value for SIEM webhook")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
+	authHdr := fs.String("webhook-auth", "", "Deprecated: prefer DFIR_WEBHOOK_AUTH or --webhook-auth-file")
+	authHdrFile := fs.String("webhook-auth-file", "", "Path to file containing SIEM webhook Authorization header value")
 
 	if err := fs.Parse(ReorderFlagsFirst(args, map[string]bool{})); err != nil {
 		return err
@@ -145,11 +135,15 @@ func (a *App) runExportSIEM(ctx context.Context, args []string, stdout io.Writer
 	}
 	traceID := fs.Arg(0)
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
+	if strings.TrimSpace(*authHdr) != "" {
+		fmt.Fprintf(stderr, "warning: --webhook-auth on the command line is deprecated and visible in process listings; use DFIR_WEBHOOK_AUTH or --webhook-auth-file\n")
+	}
+	resolvedWebhookAuth, err := resolveSecretValue(*authHdr, *authHdrFile, "DFIR_WEBHOOK_AUTH")
 	if err != nil {
 		return err
 	}
-	st, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+
+	st, _, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}
@@ -196,7 +190,7 @@ func (a *App) runExportSIEM(ctx context.Context, args []string, stdout io.Writer
 	}
 
 	if *webhook != "" {
-		if err := report.PushSIEMWebhook(ctx, *webhook, *authHdr, contentType, payload); err != nil {
+		if err := report.PushSIEMWebhook(ctx, *webhook, resolvedWebhookAuth, contentType, payload); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "Pushed %s payload (%d bytes) to %s\n", strings.ToUpper(*format), len(payload), *webhook)
@@ -218,9 +212,10 @@ func (a *App) runExportSIEM(ctx context.Context, args []string, stdout io.Writer
 	return nil
 }
 
-func (a *App) runEval(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runEval(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	adapterOverride := fs.String("adapter", "", "Override model adapter from eval suite config")
 	format := fs.String("format", "text", "Output format: text, json, or sarif")
 	outPath := fs.String("out", "", "Optional output path for JSON/SARIF report")
@@ -239,10 +234,16 @@ func (a *App) runEval(ctx context.Context, args []string, stdout io.Writer) erro
 		cfg.Adapter = *adapterOverride
 	}
 
+	resolvedStoreDir := a.resolveStoreDir(sf)
 	var st *store.ForensicStore
-	if _, statErr := os.Stat(*storeDir); statErr == nil {
-		st, err = store.Open(*storeDir)
+	if _, statErr := os.Stat(resolvedStoreDir); statErr == nil || (a.entCfg != nil && a.entCfg.S3 != nil) {
+		st, _, err = a.openStore(sf, false, stderr)
 		if err != nil {
+			return err
+		}
+	} else if a.entCfg != nil {
+		// Enforce enterprise custody policy fail-closed even when evaluating snapshot-only suites.
+		if _, err := a.entCfg.ToStoreOptions(); err != nil {
 			return err
 		}
 	}

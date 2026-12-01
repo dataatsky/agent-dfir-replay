@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -269,7 +270,11 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 	b.WriteString("```mermaid\nflowchart TD\n")
 	for _, sp := range rec.AllIncidentSpans {
 		nodeID := "sp_" + sanitizeMermaidID(sp.SpanID)
-		label := fmt.Sprintf("%s\\nspan=%s\\ntrust=%s", sanitizeMermaidLabel(sp.Name), shortID(sp.SpanID), sp.TrustLevel())
+		label := fmt.Sprintf("%s\\nspan=%s\\ntrust=%s",
+			sanitizeMermaidLabel(sp.Name),
+			sanitizeMermaidLabel(shortID(sp.SpanID)),
+			sanitizeMermaidLabel(string(sp.TrustLevel())),
+		)
 		fmt.Fprintf(&b, "    %s[\"%s\"]\n", nodeID, label)
 		if sp.ParentSpanID != "" {
 			parentNode := "sp_" + sanitizeMermaidID(sp.ParentSpanID)
@@ -279,9 +284,12 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 	for _, walRec := range rec.TaintedMemories {
 		memNode := "mem_" + sanitizeMermaidID(walRec.MemoryID)
 		origNode := "orig_" + sanitizeMermaidID(walRec.OriginTraceID)
-		fmt.Fprintf(&b, "    %s[\"Patient Zero\\ntrace=%s\\nsrc=%s\"]\n", origNode, shortID(walRec.OriginTraceID), sanitizeMermaidLabel(walRec.SourceURI))
-		fmt.Fprintf(&b, "    %s[\"Memory WAL: %s\\ntrust=%s\"]\n", memNode, sanitizeMermaidLabel(walRec.MemoryID), walRec.TrustLevel)
-		fmt.Fprintf(&b, "    %s -->|\"WAL %s\"| %s\n", origNode, walRec.Operation, memNode)
+		fmt.Fprintf(&b, "    %s[\"Patient Zero\\ntrace=%s\\nsrc=%s\"]\n",
+			origNode, sanitizeMermaidLabel(shortID(walRec.OriginTraceID)), sanitizeMermaidLabel(walRec.SourceURI))
+		fmt.Fprintf(&b, "    %s[\"Memory WAL: %s\\ntrust=%s\"]\n",
+			memNode, sanitizeMermaidLabel(walRec.MemoryID), sanitizeMermaidLabel(string(walRec.TrustLevel)))
+		fmt.Fprintf(&b, "    %s -->|\"WAL %s\"| %s\n",
+			origNode, sanitizeMermaidLabel(string(walRec.Operation)), memNode)
 		if rec.PivotSpan != nil {
 			fmt.Fprintf(&b, "    %s -.->|\"RAG Inject\"| sp_%s\n", memNode, sanitizeMermaidID(rec.PivotSpan.SpanID))
 		}
@@ -294,8 +302,13 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 	b.WriteString("| :---: | :--- | :--- | :--- | :--- | :---: | :--- |\n")
 	for _, link := range rec.CausalChain {
 		fmt.Fprintf(&b, "| %d | `%s` | `%s` | `%s` | `%s` | `%v` | %s |\n",
-			link.Step, link.Relation, shortID(link.TraceID), shortID(link.SpanID),
-			link.TrustLevel, link.Tainted, escapePipes(link.Detail))
+			link.Step,
+			escapeMarkdownCodeCell(link.Relation),
+			escapeMarkdownCodeCell(shortID(link.TraceID)),
+			escapeMarkdownCodeCell(shortID(link.SpanID)),
+			escapeMarkdownCodeCell(string(link.TrustLevel)),
+			link.Tainted,
+			escapePipes(link.Detail))
 	}
 	b.WriteString("\n")
 
@@ -306,12 +319,23 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 		b.WriteString("| :--- | :---: | :--- | :--- | :--- | :--- | :--- |\n")
 		for _, m := range rec.TaintedMemories {
 			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | `%s` | `%s` | `%s` |\n",
-				m.MemoryID, m.Operation, m.Timestamp.UTC().Format(time.RFC3339),
-				m.OriginTraceID, m.SourceURI, m.TrustLevel, shortID(m.ContentSHA256))
+				escapeMarkdownCodeCell(m.MemoryID),
+				escapeMarkdownCodeCell(string(m.Operation)),
+				m.Timestamp.UTC().Format(time.RFC3339),
+				escapeMarkdownCodeCell(m.OriginTraceID),
+				escapeMarkdownCodeCell(m.SourceURI),
+				escapeMarkdownCodeCell(string(m.TrustLevel)),
+				escapeMarkdownCodeCell(shortID(m.ContentSHA256)))
 		}
 		b.WriteString("\n")
 
-		for memID, diffs := range rec.MemoryDiffs {
+		diffIDs := make([]string, 0, len(rec.MemoryDiffs))
+		for memID := range rec.MemoryDiffs {
+			diffIDs = append(diffIDs, memID)
+		}
+		sort.Strings(diffIDs)
+		for _, memID := range diffIDs {
+			diffs := rec.MemoryDiffs[memID]
 			var diffBody strings.Builder
 			for _, d := range diffs {
 				fmt.Fprintf(&diffBody, "@@ seq=%d op=%s ts=%s trace=%s source=%s @@\n",
@@ -329,7 +353,7 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 			}
 			bodyStr := diffBody.String()
 			fence := safeBacktickFence(bodyStr)
-			fmt.Fprintf(&b, "### Point-in-Time State History: `%s`\n\n", memID)
+			fmt.Fprintf(&b, "### Point-in-Time State History: `%s`\n\n", escapeMarkdownCodeCell(memID))
 			fmt.Fprintf(&b, "%sdiff\n%s%s\n\n", fence, bodyStr, fence)
 		}
 	}
@@ -352,7 +376,7 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 			fmt.Fprintf(&b, "| **Baseline (Frozen Context)** | %d | %d | %.1f%% | [%.1f%%, %.1f%%] |\n",
 				ab.BaselineHits, ab.TrialsPerArm, ab.BaselineRate*100, ab.BaselineCI95.Lower*100, ab.BaselineCI95.Upper*100)
 			fmt.Fprintf(&b, "| **Ablated (`%s` Removed)** | %d | %d | %.1f%% | [%.1f%%, %.1f%%] |\n\n",
-				ab.DroppedChunkID, ab.AblatedHits, ab.TrialsPerArm, ab.AblatedRate*100, ab.AblatedCI95.Lower*100, ab.AblatedCI95.Upper*100)
+				escapeMarkdownCodeCell(ab.DroppedChunkID), ab.AblatedHits, ab.TrialsPerArm, ab.AblatedRate*100, ab.AblatedCI95.Lower*100, ab.AblatedCI95.Upper*100)
 
 			fmt.Fprintf(&b, "- **Causal Lift ($\\Delta$):** `%+.1f%%` (Relative Risk Reduction: `%.1f%%`)\n", ab.CausalLift*100, ab.RelativeRiskDrop*100)
 			fmt.Fprintf(&b, "- **One-Sided Fisher's Exact Test $p$-value:** `%.4e`\n", ab.FisherOneSidedPValue)
@@ -373,7 +397,7 @@ func RenderMarkdownReport(rec *schema.TraceReconstruction, ablations []*schema.A
 // SignMarkdownReport appends an embedded Ed25519 signature comment attesting to the exact body SHA-256.
 func SignMarkdownReport(markdown string, signer *crypto.Signer) (string, error) {
 	if signer == nil || !signer.CanSign() {
-		return markdown, nil
+		return "", fmt.Errorf("cannot sign markdown report: signer is nil or lacks private key")
 	}
 	cleanBody := stripSignatureFooter(markdown)
 	sum := sha256.Sum256([]byte(cleanBody))
@@ -392,19 +416,12 @@ func SignMarkdownReport(markdown string, signer *crypto.Signer) (string, error) 
 
 // VerifyMarkdownReport verifies the embedded Ed25519 signature comment on a Markdown report.
 func VerifyMarkdownReport(signedMarkdown string, trustedPubHex string) (*crypto.SignatureManifest, error) {
-	idx := strings.LastIndex(signedMarkdown, "\n"+reportSigPrefix)
-	if idx < 0 {
-		return nil, fmt.Errorf("%w: report contains no embedded ed25519 signature footer", crypto.ErrInvalidSignature)
+	if strings.TrimSpace(trustedPubHex) == "" {
+		return nil, fmt.Errorf("%w: trusted public key is required to verify markdown report", crypto.ErrInvalidSignature)
 	}
-	body := signedMarkdown[:idx]
-	footerLine := strings.TrimSpace(signedMarkdown[idx+1:])
-	if !strings.HasPrefix(footerLine, reportSigPrefix) || !strings.HasSuffix(footerLine, reportSigSuffix) {
-		return nil, fmt.Errorf("%w: malformed signature footer", crypto.ErrInvalidSignature)
-	}
-	jsonPart := strings.TrimSuffix(strings.TrimPrefix(footerLine, reportSigPrefix), reportSigSuffix)
-	var manifest crypto.SignatureManifest
-	if err := json.Unmarshal([]byte(jsonPart), &manifest); err != nil {
-		return nil, fmt.Errorf("%w: invalid signature json: %w", crypto.ErrInvalidSignature, err)
+	body, manifest, ok := splitTrailingSignatureFooter(signedMarkdown)
+	if !ok {
+		return nil, fmt.Errorf("%w: report contains no valid trailing ed25519 signature footer", crypto.ErrInvalidSignature)
 	}
 
 	sum := sha256.Sum256([]byte(body))
@@ -415,9 +432,32 @@ func VerifyMarkdownReport(signedMarkdown string, trustedPubHex string) (*crypto.
 	return &manifest, nil
 }
 
+// splitTrailingSignatureFooter extracts the report body and parsed SignatureManifest ONLY when
+// the strictly final line of md is a valid report signature comment with valid manifest JSON.
+func splitTrailingSignatureFooter(md string) (string, crypto.SignatureManifest, bool) {
+	trimmed := strings.TrimRight(md, "\r\n")
+	lastNL := strings.LastIndexByte(trimmed, '\n')
+	if lastNL < 0 {
+		return "", crypto.SignatureManifest{}, false
+	}
+	footerLine := strings.TrimSpace(trimmed[lastNL+1:])
+	if !strings.HasPrefix(footerLine, reportSigPrefix) || !strings.HasSuffix(footerLine, reportSigSuffix) {
+		return "", crypto.SignatureManifest{}, false
+	}
+	jsonPart := strings.TrimSuffix(strings.TrimPrefix(footerLine, reportSigPrefix), reportSigSuffix)
+	var manifest crypto.SignatureManifest
+	if err := json.Unmarshal([]byte(jsonPart), &manifest); err != nil {
+		return "", crypto.SignatureManifest{}, false
+	}
+	if manifest.ArtifactHash == "" || manifest.SignatureB64 == "" || manifest.PublicKeyHex == "" {
+		return "", crypto.SignatureManifest{}, false
+	}
+	return trimmed[:lastNL], manifest, true
+}
+
 func stripSignatureFooter(md string) string {
-	if idx := strings.LastIndex(md, "\n"+reportSigPrefix); idx >= 0 {
-		return md[:idx]
+	if body, _, ok := splitTrailingSignatureFooter(md); ok {
+		return body
 	}
 	return md
 }
@@ -443,6 +483,7 @@ func shortID(s string) string {
 
 func sanitizeMermaidLabel(s string) string {
 	r := strings.NewReplacer(
+		`\`, `/`,
 		`"`, `'`,
 		"\r", " ",
 		"\n", " ",
@@ -463,5 +504,20 @@ func safeBacktickFence(content string) string {
 }
 
 func escapePipes(s string) string {
-	return strings.ReplaceAll(s, "|", "\\|")
+	r := strings.NewReplacer(
+		"\r", " ",
+		"\n", " ",
+		"|", `\|`,
+	)
+	return r.Replace(s)
+}
+
+func escapeMarkdownCodeCell(s string) string {
+	r := strings.NewReplacer(
+		"\r", " ",
+		"\n", " ",
+		"|", `\|`,
+		"`", `'`,
+	)
+	return r.Replace(s)
 }
