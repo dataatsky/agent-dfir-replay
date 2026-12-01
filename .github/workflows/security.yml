@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 concurrency:
   group: security-${{ github.ref }}
@@ -20,9 +19,14 @@ jobs:
   govulncheck:
     name: Go Vulnerability Scan (govulncheck)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -38,9 +42,15 @@ jobs:
   gosec:
     name: Go Security AST Scan (gosec)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -51,7 +61,7 @@ jobs:
       - name: Run gosec (SARIF)
         uses: securego/gosec@master
         with:
-          args: "-no-fail -exclude=G104,G204,G304 -fmt sarif -out gosec-results.sarif ./..."
+          args: "-severity=high -confidence=high -exclude=G204,G304 -fmt sarif -out gosec-results.sarif ./..."
 
       - name: Upload gosec SARIF to GitHub Security
         uses: github/codeql-action/upload-sarif@v4
@@ -62,9 +72,15 @@ jobs:
   codeql:
     name: CodeQL SAST (Go)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -83,11 +99,15 @@ jobs:
   gitleaks:
     name: Secret & Key Leak Detection (Gitleaks)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run Gitleaks
         uses: gitleaks/gitleaks-action@v3
@@ -97,9 +117,15 @@ jobs:
   trivy:
     name: Container, IaC & Filesystem Scan (Trivy)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Run Trivy Misconfiguration & Vulnerability Scan
         uses: aquasecurity/trivy-action@master

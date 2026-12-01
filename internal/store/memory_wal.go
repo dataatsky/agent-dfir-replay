@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -119,6 +120,9 @@ type WALAppendInput struct {
 // Append writes a new immutable provenance record to the Memory WAL, chaining onto the previous entry hash
 // and attaching an Ed25519 signature over wal_hash if a Signer is configured.
 func (w *MemoryWAL) Append(in WALAppendInput) (schema.MemoryWALRecord, error) {
+	if w.signer != nil && !w.signer.CanSign() {
+		return schema.MemoryWALRecord{}, ErrReadOnlyStore
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -167,10 +171,7 @@ func (w *MemoryWAL) Append(in WALAppendInput) (schema.MemoryWALRecord, error) {
 		contentSum := sha256.Sum256([]byte(in.Content))
 		contentSHA := hex.EncodeToString(contentSum[:])
 
-		preview := strings.TrimSpace(in.Content)
-		if len(preview) > 120 {
-			preview = preview[:117] + "..."
-		}
+		preview := makeContentPreview(in.Content)
 
 		tsStr := in.Timestamp.Format(time.RFC3339Nano)
 		walHash := computeWALEntryHash(
@@ -222,7 +223,7 @@ func (w *MemoryWAL) Append(in WALAppendInput) (schema.MemoryWALRecord, error) {
 			sqlite.Text(sig),
 		)
 		if err := w.db.Exec(stmt); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "database is locked") {
+			if strings.Contains(err.Error(), "UNIQUE constraint failed") || sqlite.IsBusyError(err.Error()) {
 				lastErr = err
 				time.Sleep(time.Duration(15*(attempt+1)) * time.Millisecond)
 				continue
@@ -315,13 +316,10 @@ func (w *MemoryWAL) HeadCheckpoint() (int64, string, error) {
 	return rows[0].SeqID, rows[0].WALHash, nil
 }
 
-// VerifyChainWithHead validates the WAL chain and asserts the chain tip meets expectedMinSeq/expectedHeadHash.
+// VerifyChainWithHead validates the WAL chain and asserts the chain tip meets expectedMinSeq/expectedHeadHash
+// atomically from the same verified snapshot (no TOCTOU race).
 func (w *MemoryWAL) VerifyChainWithHead(expectedMinSeq int64, expectedHeadHash string) (int, error) {
-	count, err := w.VerifyChain()
-	if err != nil {
-		return 0, err
-	}
-	seq, head, err := w.HeadCheckpoint()
+	count, seq, head, err := w.verifyChainInternal()
 	if err != nil {
 		return 0, err
 	}
@@ -344,8 +342,10 @@ func (w *MemoryWAL) DiffMemory(memoryID string) ([]schema.MemoryDiff, error) {
 	prevContent := ""
 	for _, rec := range history {
 		afterContent := rec.ContentFull
+		afterSHA := rec.ContentSHA256
 		if rec.Operation == schema.WALDelete {
 			afterContent = ""
+			afterSHA = ""
 		}
 		diffs = append(diffs, schema.MemoryDiff{
 			MemoryID:      rec.MemoryID,
@@ -358,18 +358,34 @@ func (w *MemoryWAL) DiffMemory(memoryID string) ([]schema.MemoryDiff, error) {
 			BeforeContent: prevContent,
 			AfterContent:  afterContent,
 			BeforeSHA256:  rec.PrevContentSHA256,
-			AfterSHA256:   rec.ContentSHA256,
+			AfterSHA256:   afterSHA,
 		})
 		prevContent = afterContent
 	}
 	return diffs, nil
 }
 
-// VerifyChain validates the cryptographic SHA-256 hash chain, content hashes, and Ed25519 signatures of every WAL row.
+// VerifyChain validates the cryptographic SHA-256 hash chain, content hashes, content_preview,
+// per-memory prev_content_sha256 continuity, SQLite immutability triggers, and Ed25519 signatures.
 func (w *MemoryWAL) VerifyChain() (int, error) {
+	count, _, _, err := w.verifyChainInternal()
+	return count, err
+}
+
+func (w *MemoryWAL) verifyChainInternal() (int, int64, string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err := verifyImmutabilityTriggers(w.db, "memory_wal", map[string]string{
+		"trg_memory_wal_no_update": "BEFORE UPDATE",
+		"trg_memory_wal_no_delete": "BEFORE DELETE",
+	}); err != nil {
+		return 0, 0, "", fmt.Errorf("%w: %w", ErrTamperedWALChain, err)
+	}
+
 	rows, err := sqlite.QueryJSON[walRow](w.db, `SELECT * FROM memory_wal ORDER BY seq_id ASC;`)
 	if err != nil {
-		return 0, err
+		return 0, 0, "", err
 	}
 	expectedPrev := genesisWALHash
 	trustedPub := ""
@@ -377,14 +393,26 @@ func (w *MemoryWAL) VerifyChain() (int, error) {
 		trustedPub = w.signer.PublicKeyHex()
 	}
 
+	lastContentSHA := make(map[string]string)
+	var headSeq int64
+	headHash := genesisWALHash
+
 	for _, r := range rows {
 		if r.PrevWALHash != expectedPrev {
-			return 0, fmt.Errorf("%w at seq_id=%d: prev_wal_hash=%s expected=%s", ErrTamperedWALChain, r.SeqID, r.PrevWALHash, expectedPrev)
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: prev_wal_hash=%s expected=%s", ErrTamperedWALChain, r.SeqID, r.PrevWALHash, expectedPrev)
 		}
 		contentSum := sha256.Sum256([]byte(r.ContentFull))
 		actualContentSHA := hex.EncodeToString(contentSum[:])
 		if actualContentSHA != r.ContentSHA256 {
-			return 0, fmt.Errorf("%w at seq_id=%d: content_sha256 mismatch", ErrTamperedWALChain, r.SeqID)
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: content_sha256 mismatch", ErrTamperedWALChain, r.SeqID)
+		}
+		expectedPreview := makeContentPreview(r.ContentFull)
+		if r.ContentPreview != expectedPreview {
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: content_preview mismatch", ErrTamperedWALChain, r.SeqID)
+		}
+		expectedPrevContent := lastContentSHA[r.MemoryID]
+		if r.PrevContentSHA256 != expectedPrevContent {
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: prev_content_sha256=%s expected=%s", ErrTamperedWALChain, r.SeqID, r.PrevContentSHA256, expectedPrevContent)
 		}
 		expectedHash := computeWALEntryHash(
 			r.SeqID,
@@ -402,29 +430,41 @@ func (w *MemoryWAL) VerifyChain() (int, error) {
 			r.PrevWALHash,
 		)
 		if r.WALHash != expectedHash {
-			return 0, fmt.Errorf("%w at seq_id=%d: wal_hash=%s expected=%s", ErrTamperedWALChain, r.SeqID, r.WALHash, expectedHash)
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: wal_hash=%s expected=%s", ErrTamperedWALChain, r.SeqID, r.WALHash, expectedHash)
 		}
 		if r.Signature != "" {
 			if err := crypto.VerifyDetachedString(r.Signature, "wal_record", r.WALHash, trustedPub); err != nil {
-				return 0, fmt.Errorf("%w at seq_id=%d: %w", ErrTamperedWALChain, r.SeqID, err)
+				return 0, 0, "", fmt.Errorf("%w at seq_id=%d: %w", ErrTamperedWALChain, r.SeqID, err)
 			}
 		} else if w.signer != nil {
-			return 0, fmt.Errorf("%w at seq_id=%d: missing required ed25519 signature", ErrTamperedWALChain, r.SeqID)
+			return 0, 0, "", fmt.Errorf("%w at seq_id=%d: missing required ed25519 signature", ErrTamperedWALChain, r.SeqID)
 		}
+		lastContentSHA[r.MemoryID] = r.ContentSHA256
 		expectedPrev = r.WALHash
+		headSeq = r.SeqID
+		headHash = r.WALHash
 	}
-	return len(rows), nil
+	return len(rows), headSeq, headHash, nil
+}
+
+func makeContentPreview(content string) string {
+	preview := strings.TrimSpace(content)
+	runes := []rune(preview)
+	if len(runes) > 120 {
+		return string(runes[:117]) + "..."
+	}
+	return preview
 }
 
 func computeWALEntryHash(
 	seq int64,
 	memoryID, op, ts, traceID, spanID, principal, sourceURI, docVer, trustLevel, contentSHA, prevContentSHA, prevWALHash string,
 ) string {
-	payload := fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
-		seq, memoryID, op, ts, traceID, spanID, principal, sourceURI, docVer, trustLevel, contentSHA, prevContentSHA, prevWALHash,
+	return lengthPrefixedHash("wal.v2",
+		strconv.FormatInt(seq, 10),
+		memoryID, op, ts, traceID, spanID, principal, sourceURI, docVer, trustLevel,
+		contentSHA, prevContentSHA, prevWALHash,
 	)
-	sum := sha256.Sum256([]byte(payload))
-	return hex.EncodeToString(sum[:])
 }
 
 func decodeWALRows(rows []walRow) ([]schema.MemoryWALRecord, error) {

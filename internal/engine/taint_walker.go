@@ -52,10 +52,13 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 
 	// Compute effective taint propagation across the span tree and detect Context Laundering
 	// (PROVENANCE_STRIPPED_HANDOFF) where an upstream span or earlier child sub-span carried taint
-	// (untrusted_external or dfir.taint.inherited=true) before delegating to an internal_trusted child
-	// whose dfir.taint.inherited was dropped to false.
+	// (untrusted_external or dfir.taint.inherited=true) before delegating to a non-untrusted child
+	// whose dfir.taint.inherited was dropped to false or omitted.
 	effectiveTaint := make(map[string]bool, len(spans))
 	taintIntroducer := make(map[string]string, len(spans)) // spanID -> spanID that introduced taint
+	subtreeTaint := make(map[string]bool, len(spans))      // spanID -> true if span or any descendant is tainted
+	subtreeSource := make(map[string]string, len(spans))   // spanID -> introducer spanID in subtree
+	subtreeTime := make(map[string]time.Time, len(spans))  // spanID -> earliest taint timestamp in subtree
 	var findings []schema.ForensicFinding
 	launderedSpans := make(map[string]schema.ForensicFinding)
 
@@ -65,42 +68,124 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 		if declaredTaint || isUntrusted {
 			effectiveTaint[sp.SpanID] = true
 			taintIntroducer[sp.SpanID] = sp.SpanID
+			subtreeTaint[sp.SpanID] = true
+			subtreeSource[sp.SpanID] = sp.SpanID
+			subtreeTime[sp.SpanID] = sp.StartTime
 		}
 	}
 
-	// Propagate taint chronologically from tainted sub-spans (e.g., Researcher reading untrusted PDF
-	// in tool.output/gen_ai.retrieval) up to their enclosing agent span for post-retrieval handoffs,
-	// and down parent->child delegation links.
-	for _, sp := range spans {
-		parent, hasParent := byID[sp.ParentSpanID]
-		if !hasParent {
-			continue
+	parentTaintSource := func(parent, sp schema.Span) (bool, string) {
+		if effectiveTaint[parent.SpanID] {
+			src := taintIntroducer[parent.SpanID]
+			if src == "" {
+				src = parent.SpanID
+			}
+			return true, src
 		}
+		for _, sib := range childrenOf[parent.SpanID] {
+			if sib.SpanID == sp.SpanID {
+				continue
+			}
+			if !subtreeTaint[sib.SpanID] {
+				continue
+			}
+			sibTaintTime := subtreeTime[sib.SpanID]
+			if sibTaintTime.IsZero() {
+				sibTaintTime = sib.StartTime
+			}
+			if !sib.StartTime.After(sp.StartTime) || !sibTaintTime.After(sp.StartTime) {
+				src := subtreeSource[sib.SpanID]
+				if src == "" {
+					src = sib.SpanID
+				}
+				return true, src
+			}
+		}
+		return false, ""
+	}
 
-		// Determine if parent was already tainted prior to sp.StartTime (either directly on parent
-		// or via an earlier sibling sub-span under parent that processed untrusted data).
-		parentTaintedBeforeChild := effectiveTaint[parent.SpanID]
-		sourceSpanID := parent.SpanID
-		if !parentTaintedBeforeChild {
-			for _, sib := range childrenOf[parent.SpanID] {
-				if sib.SpanID == sp.SpanID {
-					continue
+	// Fixed-point taint propagation over the parent-child span graph, immune to clock skew,
+	// multi-hop nested subtrees, and parent_span_id cycles.
+	maxIterations := len(spans) + 1
+	for iter := 0; iter < maxIterations; iter++ {
+		changed := false
+
+		// Bubble taint upward from child subtrees to their enclosing parents so later siblings
+		// of the enclosing span observe taint introduced at any nesting depth.
+		for _, sp := range spans {
+			if !subtreeTaint[sp.SpanID] {
+				continue
+			}
+			parent, hasParent := byID[sp.ParentSpanID]
+			if !hasParent || parent.SpanID == sp.SpanID {
+				continue
+			}
+			childTime := subtreeTime[sp.SpanID]
+			if childTime.IsZero() {
+				childTime = sp.StartTime
+			}
+			if !subtreeTaint[parent.SpanID] {
+				subtreeTaint[parent.SpanID] = true
+				src := subtreeSource[sp.SpanID]
+				if src == "" {
+					src = sp.SpanID
 				}
-				if !sib.StartTime.After(sp.StartTime) && effectiveTaint[sib.SpanID] {
-					parentTaintedBeforeChild = true
-					sourceSpanID = sib.SpanID
-					break
-				}
+				subtreeSource[parent.SpanID] = src
+				subtreeTime[parent.SpanID] = childTime
+				changed = true
+			} else if !childTime.IsZero() && (subtreeTime[parent.SpanID].IsZero() || childTime.Before(subtreeTime[parent.SpanID])) {
+				subtreeTime[parent.SpanID] = childTime
+				changed = true
 			}
 		}
 
+		// Propagate taint downward along parent->child links and across earlier tainted sibling subtrees.
+		for _, sp := range spans {
+			if effectiveTaint[sp.SpanID] {
+				continue
+			}
+			parent, hasParent := byID[sp.ParentSpanID]
+			if !hasParent || parent.SpanID == sp.SpanID {
+				continue
+			}
+			if tainted, src := parentTaintSource(parent, sp); tainted {
+				effectiveTaint[sp.SpanID] = true
+				if taintIntroducer[sp.SpanID] == "" {
+					taintIntroducer[sp.SpanID] = src
+				}
+				if !subtreeTaint[sp.SpanID] {
+					subtreeTaint[sp.SpanID] = true
+					subtreeSource[sp.SpanID] = src
+					subtreeTime[sp.SpanID] = sp.StartTime
+				}
+				changed = true
+			}
+		}
+
+		if !changed {
+			break
+		}
+	}
+
+	// Evaluate trust-boundary violations once taint propagation has converged.
+	for _, sp := range spans {
+		parent, hasParent := byID[sp.ParentSpanID]
+		if !hasParent || parent.SpanID == sp.SpanID {
+			continue
+		}
+
+		parentTaintedBeforeChild, sourceSpanID := parentTaintSource(parent, sp)
 		if !parentTaintedBeforeChild {
 			continue
 		}
 
 		childDeclaredTaint, hasAttr := sp.TaintInherited()
 		isBoundary := isInterAgentOrInferenceBoundary(parent, sp)
-		if isBoundary && sp.TrustLevel() == schema.TrustInternalTrusted && (!hasAttr || !childDeclaredTaint) {
+		if isBoundary && sp.TrustLevel() != schema.TrustUntrustedExternal && (!hasAttr || !childDeclaredTaint) {
+			trustLabel := string(sp.TrustLevel())
+			if trustLabel == "" {
+				trustLabel = "<unspecified>"
+			}
 			finding := schema.ForensicFinding{
 				Code:          schema.AnomalyProvenanceStrippedHandoff,
 				Severity:      "CRITICAL",
@@ -111,7 +196,7 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 				Summary: fmt.Sprintf(
 					"Provenance stripping detected at span %s (%s): upstream span %s carried untrusted taint, "+
 						"but delegated handoff to %q was marked %s with dfir.taint.inherited=false",
-					sp.SpanID, sp.Name, sourceSpanID, sp.Principal(), sp.TrustLevel(),
+					sp.SpanID, sp.Name, sourceSpanID, sp.Principal(), trustLabel,
 				),
 			}
 			findings = append(findings, finding)
@@ -124,7 +209,7 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 		if parent.Principal() != "" && sp.Principal() != "" && parent.Principal() != sp.Principal() {
 			parentScopes := parent.OAuthScopes()
 			childScopes := sp.OAuthScopes()
-			if len(parentScopes) > 0 && len(childScopes) > 0 {
+			if len(childScopes) > 0 {
 				var escalated []string
 				for _, cs := range childScopes {
 					if !slices.Contains(parentScopes, cs) {
@@ -148,12 +233,6 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 					})
 				}
 			}
-		}
-
-		// Recover effective taint across laundered boundaries so downstream egress is still linked.
-		effectiveTaint[sp.SpanID] = true
-		if taintIntroducer[sp.SpanID] == "" {
-			taintIntroducer[sp.SpanID] = sourceSpanID
 		}
 	}
 
@@ -215,16 +294,28 @@ func (tw *TaintWalker) Reconstruct(incidentTraceID string) (*schema.TraceReconst
 				return nil, err
 			}
 
-			// Also inspect full mutation history in case an earlier INSERT/UPDATE introduced taint.
-			history, _ := tw.wal.GetHistory(memID)
+			// Deleted memories are no longer active at pivotSpan.StartTime.
+			if walRec.Operation == schema.WALDelete {
+				continue
+			}
+
+			// Inspect active record and, only if its trust level is unspecified, walk backward
+			// through mutation history until hitting an explicit trust classification or DELETE.
 			var poisonRec *schema.MemoryWALRecord
 			if walRec.TrustLevel == schema.TrustUntrustedExternal {
 				cp := walRec
 				poisonRec = &cp
-			} else {
+			} else if walRec.TrustLevel == "" {
+				history, histErr := tw.wal.GetHistory(memID)
+				if histErr != nil {
+					return nil, histErr
+				}
 				for i := len(history) - 1; i >= 0; i-- {
 					if history[i].Timestamp.After(pivotSpan.StartTime) {
 						continue
+					}
+					if history[i].Operation == schema.WALDelete || history[i].TrustLevel == schema.TrustInternalTrusted {
+						break
 					}
 					if history[i].TrustLevel == schema.TrustUntrustedExternal {
 						cp := history[i]
@@ -521,11 +612,20 @@ func collectContextProvenance(
 	addMemIDs(pivot.RetrievedMemoryIDs())
 
 	var feedingSpans []schema.Span
-	// Inspect children of pivot or siblings under pivot's parent (gen_ai.retrieval and tool.output)
-	// that occurred at or before pivot.EndTime.
-	candidates := append([]schema.Span{}, childrenOf[pivot.SpanID]...)
+	// Inspect children of pivot (at or before pivot.EndTime) and earlier siblings under pivot's
+	// parent / ancestors (at or before pivot.StartTime), excluding post-pivot siblings.
+	var candidates []schema.Span
+	for _, ch := range childrenOf[pivot.SpanID] {
+		if pivot.EndTime.IsZero() || !ch.StartTime.After(pivot.EndTime) {
+			candidates = append(candidates, ch)
+		}
+	}
 	if pivot.ParentSpanID != "" {
-		candidates = append(candidates, childrenOf[pivot.ParentSpanID]...)
+		for _, sib := range childrenOf[pivot.ParentSpanID] {
+			if !sib.StartTime.After(pivot.StartTime) {
+				candidates = append(candidates, sib)
+			}
+		}
 	}
 	// Also walk ancestors to catch untrusted inputs ingested by upstream delegating agents.
 	curr := pivot.ParentSpanID

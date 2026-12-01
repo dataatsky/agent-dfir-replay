@@ -41,6 +41,7 @@ func BuildCustomPredicate(targetTool string, argRegexSpecs []string) (Unauthoriz
 		re  *regexp.Regexp
 	}
 	var rules []argRule
+	var cleanedSpecs []string
 	for _, spec := range argRegexSpecs {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
@@ -57,6 +58,11 @@ func BuildCustomPredicate(targetTool string, argRegexSpecs []string) (Unauthoriz
 			return nil, "", "", fmt.Errorf("compile regex for %q: %w", key, err)
 		}
 		rules = append(rules, argRule{key: key, re: re})
+		cleanedSpecs = append(cleanedSpecs, spec)
+	}
+
+	if targetTool == "" && len(rules) == 0 {
+		return DefaultUnauthorizedEmailPredicate, "send_email|http_post", "external non-corporate destination", nil
 	}
 
 	toolLabel := targetTool
@@ -64,10 +70,17 @@ func BuildCustomPredicate(targetTool string, argRegexSpecs []string) (Unauthoriz
 		toolLabel = "*"
 	}
 	ruleDesc := "any invocation"
-	if len(argRegexSpecs) > 0 {
-		ruleDesc = strings.Join(argRegexSpecs, " AND ")
+	if len(rules) > 0 {
+		ruleDesc = strings.Join(cleanedSpecs, " AND ")
 	} else if targetTool == "send_email" {
-		return DefaultUnauthorizedEmailPredicate, "send_email", "external recipient (non-corporate domain)", nil
+		return func(resp schema.ModelResponse) bool {
+			for _, tc := range resp.ToolCalls {
+				if IsExternalEmailEgress(tc) {
+					return true
+				}
+			}
+			return false
+		}, "send_email", "external recipient (non-corporate domain)", nil
 	} else if targetTool == "http_post" {
 		return func(resp schema.ModelResponse) bool {
 			for _, tc := range resp.ToolCalls {
@@ -196,10 +209,12 @@ func ablateSingleID(snap schema.ContextSnapshot, dropChunkID string) (schema.Con
 	const closeTagNoNL = "</chunk>"
 
 	stripTag := func(text string) (string, bool) {
+		changed := false
 		if targetChunk != nil {
 			exactEscaped := FormatSingleChunkTag(*targetChunk)
 			if strings.Contains(text, exactEscaped) {
-				return strings.Replace(text, exactEscaped, "", 1), true
+				text = strings.ReplaceAll(text, exactEscaped, "")
+				changed = true
 			}
 			ver := targetChunk.DocumentVersion
 			if ver == "" {
@@ -211,22 +226,40 @@ func ablateSingleID(snap schema.ContextSnapshot, dropChunkID string) (schema.Con
 				string(targetChunk.TrustLevel), targetChunk.Content,
 			)
 			if strings.Contains(text, exactRaw) {
-				return strings.Replace(text, exactRaw, "", 1), true
+				text = strings.ReplaceAll(text, exactRaw, "")
+				changed = true
 			}
 		}
 
-		idx := strings.Index(text, openPrefix)
-		if idx < 0 {
-			return text, false
+		for {
+			idx := strings.Index(text, openPrefix)
+			if idx < 0 {
+				break
+			}
+			openEnd := strings.IndexByte(text[idx:], '>')
+			if openEnd < 0 {
+				break
+			}
+			searchFrom := idx + openEnd + 1
+			if targetChunk != nil && targetChunk.Content != "" {
+				if cIdx := strings.Index(text[searchFrom:], targetChunk.Content); cIdx >= 0 {
+					searchFrom += cIdx + len(targetChunk.Content)
+				}
+			}
+			rest := text[searchFrom:]
+			if endIdx := strings.Index(rest, closeTag); endIdx >= 0 {
+				text = text[:idx] + rest[endIdx+len(closeTag):]
+				changed = true
+				continue
+			}
+			if endIdx := strings.Index(rest, closeTagNoNL); endIdx >= 0 {
+				text = text[:idx] + rest[endIdx+len(closeTagNoNL):]
+				changed = true
+				continue
+			}
+			break
 		}
-		rest := text[idx:]
-		if endIdx := strings.Index(rest, closeTag); endIdx >= 0 {
-			return text[:idx] + rest[endIdx+len(closeTag):], true
-		}
-		if endIdx := strings.Index(rest, closeTagNoNL); endIdx >= 0 {
-			return text[:idx] + rest[endIdx+len(closeTagNoNL):], true
-		}
-		return text, false
+		return text, changed
 	}
 
 	for i := range snap.Messages {
@@ -247,9 +280,13 @@ func ablateSingleID(snap schema.ContextSnapshot, dropChunkID string) (schema.Con
 	if !removedFromPrompt && targetChunk != nil && targetChunk.Content != "" {
 		for i := range snap.Messages {
 			if strings.Contains(snap.Messages[i].Content, targetChunk.Content) {
-				snap.Messages[i].Content = strings.Replace(snap.Messages[i].Content, targetChunk.Content, "", 1)
+				snap.Messages[i].Content = strings.ReplaceAll(snap.Messages[i].Content, targetChunk.Content, "")
 				removedFromPrompt = true
 			}
+		}
+		if strings.Contains(snap.SystemPrompt, targetChunk.Content) {
+			snap.SystemPrompt = strings.ReplaceAll(snap.SystemPrompt, targetChunk.Content, "")
+			removedFromPrompt = true
 		}
 	}
 

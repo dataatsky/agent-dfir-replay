@@ -197,23 +197,35 @@ func (a *ActiveSpan) SpanID() string {
 }
 
 // SetAttribute sets or updates a single attribute on the active span.
+// Calls after End() are ignored to prevent data races on flushed span snapshots.
 func (a *ActiveSpan) SetAttribute(key string, value any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.ended {
+		return
+	}
+	if a.span.Attributes == nil {
+		a.span.Attributes = make(map[string]any)
+	}
 	a.span.Attributes[key] = value
 }
 
 // MarkTainted marks dfir.taint.inherited = true on the active span and returns an updated context.
 func (a *ActiveSpan) MarkTainted(ctx context.Context) context.Context {
 	a.mu.Lock()
-	a.span.Attributes[schema.AttrDFIRTaintInherited] = true
+	if !a.ended {
+		if a.span.Attributes == nil {
+			a.span.Attributes = make(map[string]any)
+		}
+		a.span.Attributes[schema.AttrDFIRTaintInherited] = true
+	}
 	sc := SpanContext{
 		TraceID:        a.span.TraceID,
 		SpanID:         a.span.SpanID,
 		Principal:      a.span.Principal(),
 		TrustLevel:     a.span.TrustLevel(),
 		TaintInherited: true,
-		OAuthScopes:    a.span.OAuthScopes(),
+		OAuthScopes:    append([]string(nil), a.span.OAuthScopes()...),
 	}
 	a.mu.Unlock()
 	return WithSpanContext(ctx, sc)
@@ -223,6 +235,9 @@ func (a *ActiveSpan) MarkTainted(ctx context.Context) context.Context {
 func (a *ActiveSpan) SetStatus(status string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.ended {
+		return
+	}
 	a.span.Status = status
 }
 
@@ -235,7 +250,7 @@ func (a *ActiveSpan) End() error {
 	}
 	a.ended = true
 	a.span.EndTime = a.tracer.now()
-	snapshot := a.span
+	snapshot := cloneSpan(a.span)
 	a.mu.Unlock()
 
 	if a.tracer.sink != nil {
@@ -246,11 +261,44 @@ func (a *ActiveSpan) End() error {
 	return nil
 }
 
-// Span returns a copy of the current Span struct.
+// Span returns a deep-cloned copy of the current Span struct safe for concurrent reads.
 func (a *ActiveSpan) Span() schema.Span {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.span
+	return cloneSpan(a.span)
+}
+
+func cloneSpan(sp schema.Span) schema.Span {
+	out := sp
+	if sp.Attributes != nil {
+		cloned := make(map[string]any, len(sp.Attributes))
+		for k, v := range sp.Attributes {
+			cloned[k] = cloneAttrValue(v)
+		}
+		out.Attributes = cloned
+	}
+	return out
+}
+
+func cloneAttrValue(v any) any {
+	switch tv := v.(type) {
+	case []string:
+		return append([]string(nil), tv...)
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = cloneAttrValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, item := range tv {
+			out[k] = cloneAttrValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // AppendPrincipal formats a delegation hop onto an existing principal string.

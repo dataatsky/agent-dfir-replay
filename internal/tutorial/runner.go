@@ -74,6 +74,11 @@ func Run(ctx context.Context, opts Options) error {
 	fmt.Fprintf(r.out, "Sandbox workspace: %s\n\n", opts.WorkDir)
 
 	mod := strings.ToLower(strings.TrimSpace(opts.Module))
+	switch mod {
+	case "", "all", "1", "2", "3", "4", "5":
+	default:
+		return fmt.Errorf("unknown tutorial module %q (expected all, 1, 2, 3, 4, or 5)", opts.Module)
+	}
 	runAll := mod == "all" || mod == ""
 
 	if runAll || mod == "1" {

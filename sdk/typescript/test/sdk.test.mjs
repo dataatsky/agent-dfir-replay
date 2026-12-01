@@ -121,3 +121,51 @@ test("runtime exports match src/index.d.ts declarations (zero drift)", () => {
     assert.match(dts, pattern, `Exported runtime symbol "${name}" is missing from src/index.d.ts`);
   }
 });
+
+test("withDFIRMiddleware records ERROR span when wrapped fn throws", async () => {
+  const received = [];
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      received.push({ url: req.url, body: JSON.parse(raw) });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/v1/snapshots") {
+        res.end(JSON.stringify({ snapshot_ref: "cas://sha256/" + "a".repeat(64) }));
+      } else {
+        res.end(JSON.stringify({ partialSuccess: {}, ingested: 1 }));
+      }
+    });
+  });
+
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address();
+  try {
+    const client = new DFIRClient({ endpoint: `http://127.0.0.1:${port}`, timeoutMs: 2000 });
+    const ctx = createRootContext({ principal: "ts-err-agent" });
+    const wrapped = withDFIRMiddleware(client, ctx, async () => {
+      throw new Error("provider failure");
+    });
+    await assert.rejects(() => wrapped({ model: "gpt-4o", messages: [] }), /provider failure/);
+    assert.equal(received.length, 2);
+    const span = received[1].body.resourceSpans[0].scopeSpans[0].spans[0];
+    assert.equal(span.status.code, 2);
+    assert.equal(span.status.message, "provider failure");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test("extractHTTPHeaders ignores undefined values and parseTraceContext validates version/flags", () => {
+  const sc = createRootContext({ principal: "hdr-agent", taintInherited: true });
+  const headers = {
+    traceparent: formatTraceParent(sc),
+    tracestate: ["vendor=1", formatTraceState(sc, "")],
+    "x-optional": undefined,
+  };
+  const parsed = extractHTTPHeaders(headers, "");
+  assert.ok(parsed);
+  assert.equal(parsed.taintInherited, true);
+  assert.equal(parseTraceContext("ff-" + "1".repeat(32) + "-" + "2".repeat(16) + "-01"), null);
+  assert.equal(parseTraceContext("00-" + "1".repeat(32) + "-" + "2".repeat(16) + "-zz"), null);
+});

@@ -3,11 +3,8 @@ package crypto
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/agent-dfir/dfir-replay/internal/awsauth"
 )
 
 // KMSProvider abstracts external Hardware Security Module (HSM) or cloud KMS key wrapping
@@ -94,19 +93,25 @@ func (k *KMSEnvelopeCipher) Decrypt(ctx context.Context, envelopeBytes []byte, e
 		return nil, fmt.Errorf("%w: kms unwrap dek (%w)", ErrDecryptionFailed, err)
 	}
 	defer clear(dek)
+	if len(dek) != 32 {
+		return nil, fmt.Errorf("%w: kms unwrapped dek has invalid length %d (expected 32)", ErrDecryptionFailed, len(dek))
+	}
 
 	dataNonce, err := base64.StdEncoding.DecodeString(env.DataNonce)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: decode data_nonce: %w", ErrDecryptionFailed, err)
 	}
 	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: decode ciphertext: %w", ErrDecryptionFailed, err)
 	}
 
 	dataGCM, err := newGCM(dek)
 	if err != nil {
 		return nil, err
+	}
+	if len(dataNonce) != dataGCM.NonceSize() {
+		return nil, fmt.Errorf("%w: invalid kms data_nonce length %d (expected %d)", ErrDecryptionFailed, len(dataNonce), dataGCM.NonceSize())
 	}
 	plaintext, err := dataGCM.Open(nil, dataNonce, ciphertext, []byte(aad))
 	if err != nil {
@@ -159,7 +164,10 @@ func (v *VaultTransitKMSProvider) WrapDEK(ctx context.Context, dek []byte, aad s
 		"plaintext": base64.StdEncoding.EncodeToString(dek),
 		"context":   base64.StdEncoding.EncodeToString([]byte(aad)),
 	}
-	body, _ := json.Marshal(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal vault encrypt payload: %w", err)
+	}
 	reqURL := fmt.Sprintf("%s/v1/%s/encrypt/%s", v.Addr, v.Mount, url.PathEscape(v.KeyName))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -175,7 +183,10 @@ func (v *VaultTransitKMSProvider) WrapDEK(ctx context.Context, dek []byte, aad s
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read vault encrypt response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("vault encrypt http %d: %s", resp.StatusCode, string(respBytes))
 	}
@@ -198,7 +209,10 @@ func (v *VaultTransitKMSProvider) UnwrapDEK(ctx context.Context, wrapped string,
 		"ciphertext": wrapped,
 		"context":    base64.StdEncoding.EncodeToString([]byte(aad)),
 	}
-	body, _ := json.Marshal(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal vault decrypt payload: %w", err)
+	}
 	reqURL := fmt.Sprintf("%s/v1/%s/decrypt/%s", v.Addr, v.Mount, url.PathEscape(v.KeyName))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -214,7 +228,10 @@ func (v *VaultTransitKMSProvider) UnwrapDEK(ctx context.Context, wrapped string,
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read vault decrypt response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("vault decrypt http %d: %s", resp.StatusCode, string(respBytes))
 	}
@@ -321,7 +338,10 @@ func (a *AWSKMSProvider) callAWSKMS(ctx context.Context, target string, payload 
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read aws kms %s response: %w", target, err)
+	}
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("aws kms %s http %d: %s", target, resp.StatusCode, string(respBytes))
 	}
@@ -357,7 +377,10 @@ func (g *GCPCloudKMSProvider) WrapDEK(ctx context.Context, dek []byte, aad strin
 		"plaintext":                   base64.StdEncoding.EncodeToString(dek),
 		"additionalAuthenticatedData": base64.StdEncoding.EncodeToString([]byte(aad)),
 	}
-	body, _ := json.Marshal(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal gcp kms encrypt payload: %w", err)
+	}
 	reqURL := fmt.Sprintf("%s/%s:encrypt", g.Endpoint, g.ResourceName)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -370,7 +393,10 @@ func (g *GCPCloudKMSProvider) WrapDEK(ctx context.Context, dek []byte, aad strin
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read gcp kms encrypt response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("gcp kms encrypt http %d: %s", resp.StatusCode, string(respBytes))
 	}
@@ -380,6 +406,9 @@ func (g *GCPCloudKMSProvider) WrapDEK(ctx context.Context, dek []byte, aad strin
 	if err := json.Unmarshal(respBytes, &out); err != nil {
 		return "", err
 	}
+	if out.Ciphertext == "" {
+		return "", fmt.Errorf("gcp kms encrypt returned empty ciphertext")
+	}
 	return out.Ciphertext, nil
 }
 
@@ -388,7 +417,10 @@ func (g *GCPCloudKMSProvider) UnwrapDEK(ctx context.Context, wrappedB64 string, 
 		"ciphertext":                  wrappedB64,
 		"additionalAuthenticatedData": base64.StdEncoding.EncodeToString([]byte(aad)),
 	}
-	body, _ := json.Marshal(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gcp kms decrypt payload: %w", err)
+	}
 	reqURL := fmt.Sprintf("%s/%s:decrypt", g.Endpoint, g.ResourceName)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -401,7 +433,10 @@ func (g *GCPCloudKMSProvider) UnwrapDEK(ctx context.Context, wrappedB64 string, 
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read gcp kms decrypt response: %w", err)
+	}
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("gcp kms decrypt http %d: %s", resp.StatusCode, string(respBytes))
 	}
@@ -415,54 +450,14 @@ func (g *GCPCloudKMSProvider) UnwrapDEK(ctx context.Context, wrappedB64 string, 
 }
 
 func signKMSRequestV4(req *http.Request, payload []byte, region, accessKey, secretKey, sessionToken string, now time.Time) {
-	amzDate := now.UTC().Format("20060102T150405Z")
-	dateStamp := now.UTC().Format("20060102")
-	payloadSum := sha256.Sum256(payload)
-	payloadHash := hex.EncodeToString(payloadSum[:])
-
-	req.Header.Set("X-Amz-Date", amzDate)
-	if sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", sessionToken)
-	}
-
-	signedHeaders := "content-type;host;x-amz-date;x-amz-target"
-	canonicalHeaders := fmt.Sprintf("content-type:%s\nhost:%s\nx-amz-date:%s\nx-amz-target:%s\n",
-		req.Header.Get("Content-Type"), req.URL.Host, amzDate, req.Header.Get("X-Amz-Target"))
-	if sessionToken != "" {
-		signedHeaders = "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
-		canonicalHeaders = fmt.Sprintf("content-type:%s\nhost:%s\nx-amz-date:%s\nx-amz-security-token:%s\nx-amz-target:%s\n",
-			req.Header.Get("Content-Type"), req.URL.Host, amzDate, sessionToken, req.Header.Get("X-Amz-Target"))
-	}
-
-	canonReq := strings.Join([]string{
-		req.Method,
-		"/",
-		"",
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-	crSum := sha256.Sum256([]byte(canonReq))
-	scope := fmt.Sprintf("%s/%s/kms/aws4_request", dateStamp, region)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		hex.EncodeToString(crSum[:]),
-	}, "\n")
-
-	kDate := kmsHMAC([]byte("AWS4"+secretKey), dateStamp)
-	kRegion := kmsHMAC(kDate, region)
-	kService := kmsHMAC(kRegion, "kms")
-	kSigning := kmsHMAC(kService, "aws4_request")
-	sig := hex.EncodeToString(kmsHMAC(kSigning, stringToSign))
-
-	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		accessKey, scope, signedHeaders, sig))
-}
-
-func kmsHMAC(key []byte, data string) []byte {
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte(data))
-	return h.Sum(nil)
+	awsauth.SignRequest(req, awsauth.SignConfig{
+		Service:      "kms",
+		Region:       region,
+		AccessKey:    accessKey,
+		SecretKey:    secretKey,
+		SessionToken: sessionToken,
+		Payload:      payload,
+		Now:          now,
+		ExtraHeaders: []string{"content-type", "x-amz-target"},
+	})
 }

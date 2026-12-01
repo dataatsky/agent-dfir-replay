@@ -11,8 +11,9 @@ import (
 )
 
 func registerTutorialCommand(app *cli.App) {
-	app.ExtraCommands["tutorial"] = func(ctx context.Context, args []string, stdout, _ io.Writer) error {
+	app.ExtraCommands["tutorial"] = func(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fs := flag.NewFlagSet("tutorial", flag.ContinueOnError)
+		fs.SetOutput(stderr)
 		module := fs.String("module", "all", "Tutorial module to run: all, 1, 2, 3, 4, or 5")
 		auto := fs.Bool("auto", false, "Run non-interactively (auto-advance pauses and checkpoints)")
 		workDir := fs.String("work-dir", "", "Optional directory for tutorial sandbox stores (temp dir if omitted)")

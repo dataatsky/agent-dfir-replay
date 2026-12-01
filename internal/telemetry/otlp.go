@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -81,14 +82,14 @@ func ParseTraceExport(data []byte) ([]schema.Span, error) {
 	// Format 1: JSON array of schema.Span (`[...]`)
 	if trimmed[0] == '[' {
 		var spans []schema.Span
-		if err := json.Unmarshal(trimmed, &spans); err != nil {
+		if err := decodeJSONUseNumber(trimmed, &spans); err != nil {
 			return nil, fmt.Errorf("decode span json array: %w", err)
 		}
 		return normalizeImportedSpans(spans), nil
 	}
 
 	// Format 2: Single JSON object — either OTLP ExportTraceServiceRequest or single schema.Span
-	if trimmed[0] == '{' && !bytes.Contains(trimmed, []byte("\n{")) {
+	if trimmed[0] == '{' {
 		spans, err := parseSingleJSONTraceObject(trimmed)
 		if err == nil {
 			return normalizeImportedSpans(spans), nil
@@ -118,15 +119,29 @@ func ParseTraceExport(data []byte) ([]schema.Span, error) {
 	return normalizeImportedSpans(all), nil
 }
 
+func decodeJSONUseNumber(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Ensure no trailing JSON objects (so NDJSON falls through to line-by-line decoding).
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("trailing data after json value")
+	}
+	return nil
+}
+
 func parseSingleJSONTraceObject(raw []byte) ([]schema.Span, error) {
 	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	if err := decodeJSONUseNumber(raw, &probe); err != nil {
 		return nil, err
 	}
 
 	if _, hasRS := probe["resourceSpans"]; hasRS {
 		var req otlpExportRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
+		if err := decodeJSONUseNumber(raw, &req); err != nil {
 			return nil, fmt.Errorf("decode otlp resourceSpans: %w", err)
 		}
 		return convertOTLPRequest(req), nil
@@ -134,7 +149,7 @@ func parseSingleJSONTraceObject(raw []byte) ([]schema.Span, error) {
 
 	if _, hasTraceID := probe["trace_id"]; hasTraceID {
 		var sp schema.Span
-		if err := json.Unmarshal(raw, &sp); err != nil {
+		if err := decodeJSONUseNumber(raw, &sp); err != nil {
 			return nil, err
 		}
 		return []schema.Span{sp}, nil
@@ -161,6 +176,9 @@ func convertOTLPRequest(req otlpExportRequest) []schema.Span {
 				}
 
 				start := parseUnixNano(osp.StartTimeUnixNano)
+				if start.IsZero() {
+					start = time.Now().UTC()
+				}
 				end := parseUnixNano(osp.EndTimeUnixNano)
 				if end.IsZero() {
 					end = start
@@ -200,6 +218,11 @@ func decodeOTLPAnyValue(v otlpAnyValue) any {
 		return *v.DoubleValue
 	case v.IntValue != nil:
 		switch iv := v.IntValue.(type) {
+		case json.Number:
+			if parsed, err := iv.Int64(); err == nil {
+				return parsed
+			}
+			return iv.String()
 		case string:
 			if parsed, err := strconv.ParseInt(iv, 10, 64); err == nil {
 				return parsed
@@ -237,6 +260,12 @@ func decodeOTLPAnyValue(v otlpAnyValue) any {
 func parseUnixNano(raw any) time.Time {
 	var ns int64
 	switch v := raw.(type) {
+	case json.Number:
+		if parsed, err := v.Int64(); err == nil {
+			ns = parsed
+		} else if f, ferr := v.Float64(); ferr == nil {
+			ns = int64(f)
+		}
 	case string:
 		ns, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	case float64:
@@ -245,7 +274,7 @@ func parseUnixNano(raw any) time.Time {
 		ns = v
 	}
 	if ns <= 0 {
-		return time.Now().UTC()
+		return time.Time{}
 	}
 	return time.Unix(0, ns).UTC()
 }
@@ -268,6 +297,13 @@ func decodeOTLPStatus(code any, msg string) string {
 	switch v := code.(type) {
 	case string:
 		if strings.Contains(strings.ToUpper(v), "ERROR") {
+			if msg != "" {
+				return "ERROR: " + msg
+			}
+			return "ERROR"
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n == 2 {
 			if msg != "" {
 				return "ERROR: " + msg
 			}

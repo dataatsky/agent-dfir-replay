@@ -12,14 +12,12 @@ import (
 	"github.com/agent-dfir/dfir-replay/internal/engine"
 	"github.com/agent-dfir/dfir-replay/internal/report"
 	"github.com/agent-dfir/dfir-replay/internal/schema"
-	"github.com/agent-dfir/dfir-replay/internal/store"
 )
 
-func (a *App) runTrace(args []string, stdout io.Writer) error {
+func (a *App) runTrace(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	format := fs.String("format", "text", "Output format: text, json, or markdown")
 
 	normArgs := ReorderFlagsFirst(args, map[string]bool{})
@@ -31,11 +29,7 @@ func (a *App) runTrace(args []string, stdout io.Writer) error {
 	}
 	traceID := fs.Arg(0)
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	fsStore, _, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}
@@ -60,11 +54,10 @@ func (a *App) runTrace(args []string, stdout io.Writer) error {
 	}
 }
 
-func (a *App) runAblate(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runAblate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ablate", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	dropChunk := fs.String("drop-chunk", "", "Suspected memory_id / chunk_id (or comma-separated IDs) to ablate")
 	sweep := fs.Bool("sweep", false, "Automatically sweep all retrieved chunks with Holm-Bonferroni correction")
 	dryRun := fs.Bool("dry-run", false, "Estimate API requests, tokens, and USD cost without running replays")
@@ -89,11 +82,7 @@ func (a *App) runAblate(ctx context.Context, args []string, stdout io.Writer) er
 	}
 	spanID := fs.Arg(0)
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	fsStore, resolvedStoreDir, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}
@@ -122,7 +111,7 @@ func (a *App) runAblate(ctx context.Context, args []string, stdout io.Writer) er
 	if err != nil {
 		return err
 	}
-	trialsDir := filepath.Join(*storeDir, "trials")
+	trialsDir := filepath.Join(resolvedStoreDir, "trials")
 
 	if *sweep {
 		swRep, err := abEngine.RunSweep(ctx, engine.AblationConfig{
@@ -175,11 +164,10 @@ func (a *App) runAblate(ctx context.Context, args []string, stdout io.Writer) er
 	return err
 }
 
-func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writer) error {
+func (a *App) runExportReport(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("export-report", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	dropChunk := fs.String("drop-chunk", "", "Optional chunk_id(s) to ablate (defaults to auto-detected tainted memories)")
 	skipAblation := fs.Bool("skip-ablation", false, "Skip counterfactual ablation and export trace reconstruction only")
 	trials := fs.Int("trials", 30, "Number of ablation replay trials per candidate chunk")
@@ -197,11 +185,7 @@ func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writ
 	}
 	traceID := fs.Arg(0)
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	fsStore, resolvedStoreDir, err := a.openStore(sf, true, stderr)
 	if err != nil {
 		return err
 	}
@@ -228,7 +212,7 @@ func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writ
 			}
 		}
 		abEngine := engine.NewAblationEngine(fsStore.Traces, fsStore.CAS, adapter)
-		trialsDir := filepath.Join(*storeDir, "trials")
+		trialsDir := filepath.Join(resolvedStoreDir, "trials")
 		for _, chID := range candidateChunks {
 			rep, abErr := abEngine.Run(ctx, engine.AblationConfig{
 				SpanID:      rec.PivotSpan.SpanID,
@@ -252,7 +236,7 @@ func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writ
 	}
 
 	if *outPath != "" {
-		if err := atomicWriteFile(*outPath, []byte(signedMD), 0o644); err != nil {
+		if err := atomicWriteFile(*outPath, []byte(signedMD), 0o600); err != nil {
 			return fmt.Errorf("write report %s: %w", *outPath, err)
 		}
 		fmt.Fprintf(stdout, "Wrote Ed25519-signed Forensic Incident Reconstruction Report to %s\n", *outPath)
@@ -263,9 +247,10 @@ func (a *App) runExportReport(ctx context.Context, args []string, stdout io.Writ
 	return err
 }
 
-func (a *App) runWALDiff(args []string, stdout io.Writer) error {
+func (a *App) runWALDiff(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("wal-diff", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	allMems := fs.Bool("all", false, "Show point-in-time diffs for all memory IDs in the WAL")
 	format := fs.String("format", "text", "Output format: text or json")
 
@@ -277,7 +262,7 @@ func (a *App) runWALDiff(args []string, stdout io.Writer) error {
 		return fmt.Errorf("usage: dfir-replay wal-diff <memory_id> [--all] [--store .forensic] [--format text|json]")
 	}
 
-	fsStore, err := store.Open(*storeDir)
+	fsStore, _, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}

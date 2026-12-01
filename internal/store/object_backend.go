@@ -3,9 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -18,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/agent-dfir/dfir-replay/internal/awsauth"
 )
 
 // ObjectBackend abstracts immutable CAS object storage across local filesystems and S3-compatible stores.
@@ -41,7 +40,13 @@ func NewFSObjectBackend(rootDir string) (*FSObjectBackend, error) {
 	return &FSObjectBackend{rootDir: rootDir}, nil
 }
 
-const maxObjectBytes = 64 << 20 // 64 MiB safety cap on object reads
+const (
+	maxObjectBytes = 64 << 20 // 64 MiB safety cap on object reads/writes
+	maxS3ListPages = 1000     // Safety cap on S3 ListObjectsV2 pagination
+)
+
+// ErrObjectTooLarge indicates a CAS object exceeds maxObjectBytes.
+var ErrObjectTooLarge = errors.New("cas object exceeds maximum allowed size")
 
 func (f *FSObjectBackend) fullPath(key string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(strings.TrimLeft(key, "/")))
@@ -51,11 +56,45 @@ func (f *FSObjectBackend) fullPath(key string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("invalid object key %q: escapes backend root", key)
 	}
+
+	rootReal, err := filepath.EvalSymlinks(rootClean)
+	if err != nil {
+		rootReal = rootClean
+	}
+	// Check existing path components for symlinks escaping rootReal.
+	curr := dest
+	for {
+		info, lerr := os.Lstat(curr)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("invalid object key %q: symlink not allowed in cas backend", key)
+			}
+			resolved, rerr := filepath.EvalSymlinks(curr)
+			if rerr == nil {
+				rrel, relErr := filepath.Rel(rootReal, resolved)
+				if relErr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rrel) {
+					return "", fmt.Errorf("invalid object key %q: symlink escapes backend root", key)
+				}
+			}
+			break
+		}
+		if curr == rootClean {
+			break
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
+	}
 	return dest, nil
 }
 
-// PutObject atomically writes data to rootDir/key with 0444 read-only permissions.
+// PutObject atomically writes data to rootDir/key with 0400 read-only permissions using write-once os.Link.
 func (f *FSObjectBackend) PutObject(_ context.Context, key string, data []byte) error {
+	if len(data) > maxObjectBytes {
+		return fmt.Errorf("%w: %d bytes > %d", ErrObjectTooLarge, len(data), maxObjectBytes)
+	}
 	dest, err := f.fullPath(key)
 	if err != nil {
 		return err
@@ -84,38 +123,66 @@ func (f *FSObjectBackend) PutObject(_ context.Context, key string, data []byte) 
 		_ = os.Remove(tmpName)
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o400)
-	if err := os.Rename(tmpName, dest); err != nil {
+	if err := os.Chmod(tmpName, 0o400); err != nil {
 		_ = os.Remove(tmpName)
-		return err
+		return fmt.Errorf("chmod cas temp file: %w", err)
+	}
+	linkErr := os.Link(tmpName, dest)
+	_ = os.Remove(tmpName)
+	if linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
+			return nil
+		}
+		return linkErr
 	}
 	return nil
 }
 
-// GetObject reads rootDir/key from disk.
+// GetObject reads rootDir/key from disk, enforcing maxObjectBytes and rejecting symlinks.
 func (f *FSObjectBackend) GetObject(_ context.Context, key string) ([]byte, error) {
 	p, err := f.fullPath(key)
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
+	info, err := os.Lstat(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrCASNotFound
 		}
 		return nil, err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("invalid object key %q: symlink not allowed in cas backend", key)
+	}
+	file, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrCASNotFound
+		}
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, maxObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxObjectBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrObjectTooLarge, key, maxObjectBytes)
+	}
 	return data, nil
 }
 
-// StatObject checks whether rootDir/key exists on disk.
+// StatObject checks whether rootDir/key exists on disk (rejecting symlinks).
 func (f *FSObjectBackend) StatObject(_ context.Context, key string) (bool, error) {
 	p, err := f.fullPath(key)
 	if err != nil {
 		return false, err
 	}
-	_, err = os.Stat(p)
+	info, err := os.Lstat(p)
 	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("invalid object key %q: symlink not allowed in cas backend", key)
+		}
 		return true, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -130,10 +197,12 @@ func (f *FSObjectBackend) ListKeys(_ context.Context, prefix string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	// If prefix is a partial filename rather than an existing directory, walk its parent directory.
+	rootClean := filepath.Clean(f.rootDir)
+	// If prefix is a partial filename rather than an existing directory, walk its parent directory
+	// without ever escaping above rootClean.
 	info, err := os.Stat(searchRoot)
 	walkDir := searchRoot
-	if err != nil || !info.IsDir() {
+	if (err != nil || !info.IsDir()) && searchRoot != rootClean {
 		walkDir = filepath.Dir(searchRoot)
 	}
 	if _, err := os.Stat(walkDir); errors.Is(err, os.ErrNotExist) {
@@ -145,6 +214,9 @@ func (f *FSObjectBackend) ListKeys(_ context.Context, prefix string) ([]string, 
 	err = filepath.WalkDir(walkDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
 		if d.IsDir() || strings.HasPrefix(d.Name(), ".tmp-") {
 			return nil
@@ -292,7 +364,14 @@ func (s *S3HTTPBackend) GetObject(ctx context.Context, key string) ([]byte, erro
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("s3 get %s failed (%d): %s", fullKey, resp.StatusCode, string(body))
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxObjectBytes {
+		return nil, fmt.Errorf("%w: s3 object %s exceeds %d bytes", ErrObjectTooLarge, fullKey, maxObjectBytes)
+	}
+	return data, nil
 }
 
 // StatObject checks S3 object existence via signed HTTP HEAD with automatic retry on 429/5xx.
@@ -331,14 +410,15 @@ func (s *S3HTTPBackend) ListKeys(ctx context.Context, prefix string) ([]string, 
 
 	var out []string
 	var continuationToken string
-	for {
+	seenTokens := make(map[string]bool)
+	for page := 0; page < maxS3ListPages; page++ {
 		q := url.Values{}
 		q.Set("list-type", "2")
 		q.Set("prefix", fullPrefix)
 		if continuationToken != "" {
 			q.Set("continuation-token", continuationToken)
 		}
-		targetURL := fmt.Sprintf("%s/%s?%s", s.cfg.Endpoint, s.cfg.Bucket, q.Encode())
+		targetURL := fmt.Sprintf("%s/%s?%s", s.cfg.Endpoint, s.cfg.Bucket, awsauth.CanonicalQueryString(q))
 
 		resp, err := s.doWithRetry(ctx, func() (*http.Request, error) {
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -373,8 +453,18 @@ func (s *S3HTTPBackend) ListKeys(ctx context.Context, prefix string) ([]string, 
 		for _, item := range result.Contents {
 			out = append(out, strings.TrimPrefix(item.Key, stripPrefix))
 		}
-		if !result.IsTruncated || result.NextContinuationToken == "" {
+		if !result.IsTruncated {
 			break
+		}
+		if result.NextContinuationToken == "" {
+			return nil, fmt.Errorf("s3 list response truncated without NextContinuationToken")
+		}
+		if seenTokens[result.NextContinuationToken] {
+			return nil, fmt.Errorf("s3 list pagination loop detected: repeated continuation token")
+		}
+		seenTokens[result.NextContinuationToken] = true
+		if page == maxS3ListPages-1 {
+			return nil, fmt.Errorf("s3 list exceeded maximum pagination limit (%d pages)", maxS3ListPages)
 		}
 		continuationToken = result.NextContinuationToken
 	}
@@ -385,77 +475,18 @@ func (s *S3HTTPBackend) ListKeys(ctx context.Context, prefix string) ([]string, 
 
 // signRequest signs req in-place using AWS Signature Version 4 if AccessKeyID is configured.
 func (s *S3HTTPBackend) signRequest(req *http.Request, payload []byte, now time.Time) {
-	sum := sha256.Sum256(payload)
-	payloadHash := hex.EncodeToString(sum[:])
-	amzDate := now.UTC().Format("20060102T150405Z")
-	dateStamp := now.UTC().Format("20060102")
-
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-	req.Header.Set("x-amz-date", amzDate)
-	if s.cfg.SessionToken != "" {
-		req.Header.Set("x-amz-security-token", s.cfg.SessionToken)
-	}
-	if s.cfg.AccessKeyID == "" || s.cfg.SecretAccessKey == "" {
-		return
-	}
-
-	canonicalURI := req.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	canonicalQuery := req.URL.Query().Encode()
-	host := req.URL.Host
-	var canonicalHeaders, signedHeaders string
-	if s.cfg.SessionToken != "" {
-		canonicalHeaders = fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\nx-amz-security-token:%s\n",
-			host, payloadHash, amzDate, s.cfg.SessionToken)
-		signedHeaders = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
-	} else {
-		canonicalHeaders = fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", host, payloadHash, amzDate)
-		signedHeaders = "host;x-amz-content-sha256;x-amz-date"
-	}
-
-	canonicalReq := strings.Join([]string{
-		req.Method,
-		canonicalURI,
-		canonicalQuery,
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
-	canonSum := sha256.Sum256([]byte(canonicalReq))
-	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.cfg.Region)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		hex.EncodeToString(canonSum[:]),
-	}, "\n")
-
-	kDate := hmacSHA256([]byte("AWS4"+s.cfg.SecretAccessKey), dateStamp)
-	kRegion := hmacSHA256(kDate, s.cfg.Region)
-	kService := hmacSHA256(kRegion, "s3")
-	kSigning := hmacSHA256(kService, "aws4_request")
-	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
-
-	authHeader := fmt.Sprintf(
-		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.cfg.AccessKeyID, scope, signedHeaders, signature,
-	)
-	req.Header.Set("Authorization", authHeader)
-}
-
-func hmacSHA256(key []byte, data string) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(data))
-	return mac.Sum(nil)
+	awsauth.SignRequest(req, awsauth.SignConfig{
+		Service:              "s3",
+		Region:               s.cfg.Region,
+		AccessKey:            s.cfg.AccessKeyID,
+		SecretKey:            s.cfg.SecretAccessKey,
+		SessionToken:         s.cfg.SessionToken,
+		Payload:              payload,
+		Now:                  now,
+		IncludeContentSHA256: true,
+	})
 }
 
 func escapeS3Path(p string) string {
-	parts := strings.Split(p, "/")
-	for i := range parts {
-		parts[i] = url.PathEscape(parts[i])
-	}
-	return strings.Join(parts, "/")
+	return awsauth.EncodePath(p)
 }

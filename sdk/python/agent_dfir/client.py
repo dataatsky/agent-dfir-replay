@@ -7,13 +7,36 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 
+def _normalize_canonical(obj: Any) -> Any:
+    """Recursively normalize integral floats to ints to match Go store.CanonicalJSON."""
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"non-finite float not permitted in canonical JSON: {obj!r}")
+        if obj.is_integer():
+            return int(obj)
+        return obj
+    if isinstance(obj, dict):
+        return {k: _normalize_canonical(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_canonical(v) for v in obj]
+    return obj
+
+
 def canonical_json_bytes(obj: Any) -> bytes:
     """Serialize obj into deterministic canonical UTF-8 JSON matching Go store.CanonicalJSON."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    normalized = _normalize_canonical(obj)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def snapshot_sha256(snapshot: Dict[str, Any]) -> str:
@@ -27,6 +50,15 @@ def _to_otlp_attr(key: str, val: Any) -> Dict[str, Any]:
         return {"key": key, "value": {"intValue": str(val)}}
     if isinstance(val, float):
         return {"key": key, "value": {"doubleValue": val}}
+    if isinstance(val, dict):
+        return {
+            "key": key,
+            "value": {
+                "kvlistValue": {
+                    "values": [_to_otlp_attr(str(k), v) for k, v in val.items()]
+                }
+            },
+        }
     if isinstance(val, list):
         return {
             "key": key,
@@ -93,6 +125,11 @@ class DFIRClient:
         otlp_spans = []
         now_ns = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1e9)
         for sp in spans:
+            status = sp.get("status")
+            if isinstance(status, dict):
+                otlp_status = status
+            else:
+                otlp_status = {"code": 1}
             otlp_spans.append(
                 {
                     "traceId": sp["trace_id"],
@@ -104,7 +141,7 @@ class DFIRClient:
                     "attributes": [
                         _to_otlp_attr(k, v) for k, v in (sp.get("attributes") or {}).items()
                     ],
-                    "status": {"code": 1},
+                    "status": otlp_status,
                 }
             )
         payload = {
@@ -123,6 +160,8 @@ class DFIRClient:
             ]
         }
         res = self._post_json("/v1/traces", payload)
+        if not res:
+            return 0
         return int(res.get("ingested", len(spans)))
 
     def record_memory_wal(

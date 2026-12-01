@@ -30,6 +30,8 @@ var (
 	ErrCASNotFound = errors.New("cas snapshot not found")
 	// ErrTamperedCASBlob indicates the stored CAS file failed SHA-256 or Ed25519 verification.
 	ErrTamperedCASBlob = errors.New("forensic integrity violation: cas blob verification failed")
+	// ErrReadOnlyStore indicates a write was attempted on a verifier-only store without a private signing key.
+	ErrReadOnlyStore = errors.New("forensic store is verifier-only (read-only): private signing key not loaded")
 )
 
 // CASOptions configures encryption, signing, and backing object storage for CAS.
@@ -101,6 +103,9 @@ func CanonicalJSON(v any) ([]byte, string, error) {
 // PutSnapshot persists an immutable ContextSnapshot to CAS (encrypting with AES-256-GCM if configured
 // and writing a detached Ed25519 signature manifest if a Signer is configured) and returns its URI.
 func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
+	if c.signer != nil && !c.signer.CanSign() {
+		return "", ErrReadOnlyStore
+	}
 	if snap.SchemaVersion == "" {
 		snap.SchemaVersion = "dfir.cas.v1"
 	}
@@ -121,12 +126,20 @@ func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
 		uriPrefix = casEncURIPrefix
 	}
 
-	// Deduplicate if blob already exists cleanly.
-	if exists, err := c.backend.StatObject(ctx, objKey); err == nil && exists {
-		if _, err := c.readAndVerifyLocked(ctx, objKey, sigKey, digest); err != nil {
-			return "", err
+	// Deduplicate if blob already exists cleanly, propagating StatObject errors.
+	exists, statErr := c.backend.StatObject(ctx, objKey)
+	if statErr != nil {
+		return "", fmt.Errorf("stat cas object %s: %w", objKey, statErr)
+	}
+	if exists {
+		_, isEncrypted, verifyErr := c.readAndVerifyWithMetaLocked(ctx, objKey, sigKey, digest)
+		if verifyErr != nil {
+			return "", verifyErr
 		}
-		return uriPrefix + digest, nil
+		if isEncrypted {
+			return casEncURIPrefix + digest, nil
+		}
+		return casURIPrefix + digest, nil
 	}
 
 	payloadToStore := plaintext
@@ -142,10 +155,8 @@ func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
 		}
 	}
 
-	if err := c.backend.PutObject(ctx, objKey, payloadToStore); err != nil {
-		return "", fmt.Errorf("store cas object %s: %w", objKey, err)
-	}
-
+	// Write detached signature BEFORE the data blob so a transient signature write failure
+	// never leaves an orphaned unsigned .json object that bricks subsequent retries.
 	if c.signer != nil && c.signer.CanSign() {
 		manifest, err := c.signer.SignHash("cas_snapshot", digest, time.Now().UTC())
 		if err != nil {
@@ -158,6 +169,10 @@ func (c *CAS) PutSnapshot(snap schema.ContextSnapshot) (string, error) {
 		if err := c.backend.PutObject(ctx, sigKey, sigBytes); err != nil {
 			return "", fmt.Errorf("store cas signature %s: %w", sigKey, err)
 		}
+	}
+
+	if err := c.backend.PutObject(ctx, objKey, payloadToStore); err != nil {
+		return "", fmt.Errorf("store cas object %s: %w", objKey, err)
 	}
 
 	return uriPrefix + digest, nil
@@ -203,65 +218,73 @@ func (c *CAS) GetRaw(ref string) ([]byte, string, error) {
 }
 
 func (c *CAS) readAndVerifyLocked(ctx context.Context, objKey, sigKey, expectedDigest string) ([]byte, error) {
+	plaintext, _, err := c.readAndVerifyWithMetaLocked(ctx, objKey, sigKey, expectedDigest)
+	return plaintext, err
+}
+
+func (c *CAS) readAndVerifyWithMetaLocked(ctx context.Context, objKey, sigKey, expectedDigest string) ([]byte, bool, error) {
 	storedBytes, err := c.backend.GetObject(ctx, objKey)
 	if err != nil {
 		if errors.Is(err, ErrCASNotFound) {
-			return nil, fmt.Errorf("%w: %s", ErrCASNotFound, expectedDigest)
+			return nil, false, fmt.Errorf("%w: %s", ErrCASNotFound, expectedDigest)
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	plaintext := storedBytes
+	isEncrypted := false
 	if crypto.IsKMSEnvelope(storedBytes) {
+		isEncrypted = true
 		if c.kms == nil {
-			return nil, fmt.Errorf("%w: snapshot %s is KMS-encrypted; configure KMS provider", ErrTamperedCASBlob, expectedDigest)
+			return nil, true, fmt.Errorf("%w: snapshot %s is KMS-encrypted; configure KMS provider", ErrTamperedCASBlob, expectedDigest)
 		}
 		plaintext, err = c.kms.Decrypt(ctx, storedBytes, expectedDigest)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
+			return nil, true, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
 		}
 	} else if crypto.IsEncryptedEnvelope(storedBytes) {
+		isEncrypted = true
 		if c.cipher == nil {
-			return nil, fmt.Errorf("%w: snapshot %s is AES-256-GCM encrypted; provide DFIR_ENCRYPTION_KEY", ErrTamperedCASBlob, expectedDigest)
+			return nil, true, fmt.Errorf("%w: snapshot %s is AES-256-GCM encrypted; provide DFIR_ENCRYPTION_KEY", ErrTamperedCASBlob, expectedDigest)
 		}
 		plaintext, err = c.cipher.Decrypt(storedBytes, expectedDigest)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
+			return nil, true, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
 		}
 	}
 
 	actualSum := sha256.Sum256(plaintext)
 	actualHex := hex.EncodeToString(actualSum[:])
 	if actualHex != expectedDigest {
-		return nil, fmt.Errorf("%w: expected sha256 %s, got %s", ErrTamperedCASBlob, expectedDigest, actualHex)
+		return nil, isEncrypted, fmt.Errorf("%w: expected sha256 %s, got %s", ErrTamperedCASBlob, expectedDigest, actualHex)
 	}
 
 	// Verify detached Ed25519 signature manifest if present (or required by configured signer).
 	hasSig, statErr := c.backend.StatObject(ctx, sigKey)
 	if statErr != nil {
-		return nil, statErr
+		return nil, isEncrypted, statErr
 	}
 	if hasSig {
 		sigRaw, err := c.backend.GetObject(ctx, sigKey)
 		if err != nil {
-			return nil, err
+			return nil, isEncrypted, err
 		}
 		var manifest crypto.SignatureManifest
 		if err := json.Unmarshal(sigRaw, &manifest); err != nil {
-			return nil, fmt.Errorf("%w: malformed signature manifest for %s", ErrTamperedCASBlob, expectedDigest)
+			return nil, isEncrypted, fmt.Errorf("%w: malformed signature manifest for %s", ErrTamperedCASBlob, expectedDigest)
 		}
 		trustedPub := ""
 		if c.signer != nil {
 			trustedPub = c.signer.PublicKeyHex()
 		}
 		if err := crypto.VerifyManifest(manifest, "cas_snapshot", expectedDigest, trustedPub); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
+			return nil, isEncrypted, fmt.Errorf("%w: %w", ErrTamperedCASBlob, err)
 		}
 	} else if c.signer != nil {
-		return nil, fmt.Errorf("%w: missing required ed25519 signature for %s", ErrTamperedCASBlob, expectedDigest)
+		return nil, isEncrypted, fmt.Errorf("%w: missing required ed25519 signature for %s", ErrTamperedCASBlob, expectedDigest)
 	}
 
-	return plaintext, nil
+	return plaintext, isEncrypted, nil
 }
 
 func (c *CAS) resolveKeysLocked(ctx context.Context, hexRef string) (string, string, string, error) {
@@ -325,6 +348,9 @@ func (c *CAS) VerifyAll() (int, error) {
 		}
 		parts := strings.Split(k, "/")
 		digest := strings.TrimSuffix(parts[len(parts)-1], ".json")
+		if len(parts) != 3 || parts[0] != "sha256" || len(digest) != 64 || !isValidHexDigest(digest) || parts[1] != digest[:2] {
+			return count, fmt.Errorf("%w: invalid cas shard path %q", ErrTamperedCASBlob, k)
+		}
 		sigKey := strings.TrimSuffix(k, ".json") + ".sig"
 		if _, err := c.readAndVerifyLocked(ctx, k, sigKey, digest); err != nil {
 			return count, err

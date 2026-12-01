@@ -50,8 +50,10 @@ export function formatTraceState(sc, secret = process.env.DFIR_TRACESTATE_SECRET
 export function parseTraceContext(traceParent, traceState = "", secret = process.env.DFIR_TRACESTATE_SECRET || "") {
   const tp = String(traceParent || "").trim();
   const parts = tp.split("-");
-  if (parts.length !== 4 || parts[1].length !== 32 || parts[2].length !== 16) return null;
+  if (parts.length !== 4) return null;
+  if (!/^[0-9a-fA-F]{2}$/.test(parts[0]) || parts[0].toLowerCase() === "ff") return null;
   if (!/^[0-9a-fA-F]{32}$/.test(parts[1]) || !/^[0-9a-fA-F]{16}$/.test(parts[2])) return null;
+  if (!/^[0-9a-fA-F]{2}$/.test(parts[3])) return null;
   if (/^0+$/.test(parts[1]) || /^0+$/.test(parts[2])) return null;
 
   const sc = {
@@ -117,9 +119,11 @@ export function injectHTTPHeaders(sc, headers = {}, secret) {
 }
 
 export function extractHTTPHeaders(headers = {}, secret) {
-  const lower = Object.fromEntries(
-    Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)])
-  );
+  const lower = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (v === undefined || v === null) continue;
+    lower[k.toLowerCase()] = Array.isArray(v) ? v.join(",") : String(v);
+  }
   if (!lower.traceparent) return null;
   return parseTraceContext(lower.traceparent, lower.tracestate || "", secret);
 }
@@ -150,6 +154,16 @@ function toOTLPAttr(key, val) {
       value: { arrayValue: { values: val.map((item) => toOTLPAttr("", item).value) } },
     };
   }
+  if (val !== null && typeof val === "object") {
+    return {
+      key,
+      value: {
+        kvlistValue: {
+          values: Object.entries(val).map(([k, v]) => toOTLPAttr(k, v)),
+        },
+      },
+    };
+  }
   return { key, value: { stringValue: String(val) } };
 }
 
@@ -158,20 +172,32 @@ export class DFIRClient {
     this.endpoint = (opts.endpoint || "http://127.0.0.1:4318").replace(/\/+$/, "");
     this.authToken = opts.authToken || "";
     this.serviceName = opts.serviceName || "ts-ai-agent";
+    this.timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 10000;
+    this.dropOnError = Boolean(opts.dropOnError);
+    this.droppedEvents = 0;
   }
 
   async _postJSON(path, payload) {
     const headers = { "Content-Type": "application/json" };
     if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
-    const resp = await fetch(`${this.endpoint}${path}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok) {
-      throw new Error(`DFIR collector ${path} HTTP ${resp.status}: ${await resp.text()}`);
+    try {
+      const resp = await fetch(`${this.endpoint}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      if (!resp.ok) {
+        throw new Error(`DFIR collector ${path} HTTP ${resp.status}: ${await resp.text()}`);
+      }
+      return resp.json();
+    } catch (err) {
+      if (this.dropOnError) {
+        this.droppedEvents += 1;
+        return null;
+      }
+      throw err;
     }
-    return resp.json();
   }
 
   async recordSnapshot(snapshot) {
@@ -181,7 +207,7 @@ export class DFIRClient {
       ...snapshot,
     };
     const res = await this._postJSON("/v1/snapshots", payload);
-    return res.snapshot_ref;
+    return res ? res.snapshot_ref || "" : "";
   }
 
   async recordSpans(spans) {
@@ -194,7 +220,7 @@ export class DFIRClient {
       startTimeUnixNano: String(sp.startTimeUnixNano || nowNs),
       endTimeUnixNano: String(sp.endTimeUnixNano || nowNs + 1_000_000n),
       attributes: Object.entries(sp.attributes || {}).map(([k, v]) => toOTLPAttr(k, v)),
-      status: { code: 1 },
+      status: sp.status && typeof sp.status === "object" ? sp.status : { code: 1 },
     }));
     const res = await this._postJSON("/v1/traces", {
       resourceSpans: [
@@ -209,6 +235,7 @@ export class DFIRClient {
         },
       ],
     });
+    if (!res) return 0;
     return res.ingested ?? spans.length;
   }
 
@@ -219,7 +246,8 @@ export class DFIRClient {
 
 /**
  * Wraps any async LLM invocation function (e.g. Vercel AI SDK generateText / OpenAI chat)
- * to automatically capture a canonical dfir.cas.v1 snapshot and record a signed gen_ai.chat span.
+ * to automatically capture a canonical dfir.cas.v1 snapshot and record a signed gen_ai.chat span
+ * (including ERROR spans when fn throws).
  */
 export function withDFIRMiddleware(client, spanCtx, fn) {
   return async (request) => {
@@ -238,24 +266,38 @@ export function withDFIRMiddleware(client, spanCtx, fn) {
       retrieved_chunks: request.retrievedChunks || [],
     });
 
-    const result = await fn(request);
+    let result;
+    let caughtErr = null;
+    try {
+      result = await fn(request);
+    } catch (err) {
+      caughtErr = err;
+    }
     const endNs = BigInt(Date.now()) * 1_000_000n;
-    await client.recordSpans([
-      {
-        traceId: spanCtx.traceId,
-        spanId,
-        parentSpanId: spanCtx.spanId,
-        name: "gen_ai.chat",
-        startTimeUnixNano: startNs,
-        endTimeUnixNano: endNs,
-        attributes: {
-          "dfir.context.snapshot_ref": snapRef,
-          "dfir.trust.level": spanCtx.trustLevel,
-          "dfir.taint.inherited": spanCtx.taintInherited,
-          "dfir.delegation.principal": spanCtx.principal,
-        },
-      },
-    ]);
+    const attrs = {
+      "dfir.context.snapshot_ref": snapRef,
+      "dfir.trust.level": spanCtx.trustLevel,
+      "dfir.taint.inherited": spanCtx.taintInherited,
+      "dfir.delegation.principal": spanCtx.principal,
+    };
+    const spanInput = {
+      traceId: spanCtx.traceId,
+      spanId,
+      parentSpanId: spanCtx.spanId,
+      name: "gen_ai.chat",
+      startTimeUnixNano: startNs,
+      endTimeUnixNano: endNs,
+      attributes: attrs,
+    };
+    if (caughtErr) {
+      const errMsg = caughtErr instanceof Error ? caughtErr.message : String(caughtErr);
+      attrs.error = errMsg;
+      spanInput.status = { code: 2, message: errMsg };
+    }
+    await client.recordSpans([spanInput]);
+    if (caughtErr) {
+      throw caughtErr;
+    }
     return { result, snapshotRef: snapRef, spanId };
   };
 }

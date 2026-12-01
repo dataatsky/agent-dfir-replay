@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/agent-dfir/dfir-replay/internal/crypto"
 	"github.com/agent-dfir/dfir-replay/internal/sqlite"
@@ -90,15 +91,24 @@ func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) 
 
 	var objBackend ObjectBackend
 	s3Cfg := opts.S3
-	if s3Cfg == nil && os.Getenv("DFIR_S3_ENDPOINT") != "" && os.Getenv("DFIR_S3_BUCKET") != "" {
-		s3Cfg = &S3Config{
-			Endpoint:        os.Getenv("DFIR_S3_ENDPOINT"),
-			Region:          os.Getenv("DFIR_S3_REGION"),
-			Bucket:          os.Getenv("DFIR_S3_BUCKET"),
-			Prefix:          os.Getenv("DFIR_S3_PREFIX"),
-			AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
-			SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
-			SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
+	if s3Cfg == nil {
+		s3Endpoint := strings.TrimSpace(os.Getenv("DFIR_S3_ENDPOINT"))
+		s3Bucket := strings.TrimSpace(os.Getenv("DFIR_S3_BUCKET"))
+		s3Region := strings.TrimSpace(os.Getenv("DFIR_S3_REGION"))
+		s3Prefix := strings.TrimSpace(os.Getenv("DFIR_S3_PREFIX"))
+		if s3Endpoint != "" || s3Bucket != "" || s3Region != "" || s3Prefix != "" {
+			if s3Endpoint == "" || s3Bucket == "" {
+				return nil, fmt.Errorf("incomplete S3 configuration: both DFIR_S3_ENDPOINT and DFIR_S3_BUCKET must be set")
+			}
+			s3Cfg = &S3Config{
+				Endpoint:        s3Endpoint,
+				Region:          s3Region,
+				Bucket:          s3Bucket,
+				Prefix:          s3Prefix,
+				AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
+				SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
+				SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
+			}
 		}
 	}
 	if s3Cfg != nil {
@@ -116,7 +126,10 @@ func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) 
 	var kmsCipher *crypto.KMSEnvelopeCipher
 	kmsProv := opts.KMSProvider
 	if kmsProv == nil {
-		kmsProv = kmsProviderFromEnv()
+		kmsProv, err = kmsProviderFromEnv()
+		if err != nil {
+			return nil, fmt.Errorf("configure kms provider from environment: %w", err)
+		}
 	}
 	if kmsProv != nil {
 		kmsCipher, err = crypto.NewKMSEnvelopeCipher(kmsProv)
@@ -157,37 +170,50 @@ func OpenWithOptions(rootDir string, opts StoreOptions) (*ForensicStore, error) 
 	}, nil
 }
 
-func kmsProviderFromEnv() crypto.KMSProvider {
-	switch os.Getenv("DFIR_KMS_PROVIDER") {
-	case "vault", "vault-transit":
-		if os.Getenv("VAULT_ADDR") != "" && os.Getenv("DFIR_KMS_KEY_ID") != "" {
-			return crypto.NewVaultTransitKMSProvider(
-				os.Getenv("VAULT_ADDR"),
-				os.Getenv("VAULT_TOKEN"),
-				os.Getenv("DFIR_VAULT_MOUNT"),
-				os.Getenv("DFIR_KMS_KEY_ID"),
-				os.Getenv("VAULT_NAMESPACE"),
-			)
-		}
-	case "aws", "aws-kms":
-		if os.Getenv("DFIR_KMS_KEY_ID") != "" {
-			return crypto.NewAWSKMSProvider(
-				os.Getenv("DFIR_KMS_KEY_ID"),
-				os.Getenv("AWS_REGION"),
-				os.Getenv("DFIR_KMS_ENDPOINT"),
-				os.Getenv("AWS_ACCESS_KEY_ID"),
-				os.Getenv("AWS_SECRET_ACCESS_KEY"),
-				os.Getenv("AWS_SESSION_TOKEN"),
-			)
-		}
-	case "gcp", "gcp-kms":
-		if os.Getenv("DFIR_KMS_KEY_ID") != "" && os.Getenv("DFIR_GCP_ACCESS_TOKEN") != "" {
-			return crypto.NewGCPCloudKMSProvider(
-				os.Getenv("DFIR_KMS_KEY_ID"),
-				os.Getenv("DFIR_KMS_ENDPOINT"),
-				os.Getenv("DFIR_GCP_ACCESS_TOKEN"),
-			)
-		}
+func kmsProviderFromEnv() (crypto.KMSProvider, error) {
+	provider := strings.TrimSpace(os.Getenv("DFIR_KMS_PROVIDER"))
+	if provider == "" {
+		return nil, nil
 	}
-	return nil
+	switch strings.ToLower(provider) {
+	case "vault", "vault-transit":
+		addr := strings.TrimSpace(os.Getenv("VAULT_ADDR"))
+		keyID := strings.TrimSpace(os.Getenv("DFIR_KMS_KEY_ID"))
+		if addr == "" || keyID == "" {
+			return nil, fmt.Errorf("vault KMS requires both VAULT_ADDR and DFIR_KMS_KEY_ID")
+		}
+		return crypto.NewVaultTransitKMSProvider(
+			addr,
+			os.Getenv("VAULT_TOKEN"),
+			os.Getenv("DFIR_VAULT_MOUNT"),
+			keyID,
+			os.Getenv("VAULT_NAMESPACE"),
+		), nil
+	case "aws", "aws-kms":
+		keyID := strings.TrimSpace(os.Getenv("DFIR_KMS_KEY_ID"))
+		if keyID == "" {
+			return nil, fmt.Errorf("aws KMS requires DFIR_KMS_KEY_ID")
+		}
+		return crypto.NewAWSKMSProvider(
+			keyID,
+			os.Getenv("AWS_REGION"),
+			os.Getenv("DFIR_KMS_ENDPOINT"),
+			os.Getenv("AWS_ACCESS_KEY_ID"),
+			os.Getenv("AWS_SECRET_ACCESS_KEY"),
+			os.Getenv("AWS_SESSION_TOKEN"),
+		), nil
+	case "gcp", "gcp-kms":
+		keyID := strings.TrimSpace(os.Getenv("DFIR_KMS_KEY_ID"))
+		token := strings.TrimSpace(os.Getenv("DFIR_GCP_ACCESS_TOKEN"))
+		if keyID == "" || token == "" {
+			return nil, fmt.Errorf("gcp KMS requires both DFIR_KMS_KEY_ID and DFIR_GCP_ACCESS_TOKEN")
+		}
+		return crypto.NewGCPCloudKMSProvider(
+			keyID,
+			os.Getenv("DFIR_KMS_ENDPOINT"),
+			token,
+		), nil
+	default:
+		return nil, fmt.Errorf("unknown DFIR_KMS_PROVIDER %q (supported: vault, aws, gcp)", provider)
+	}
 }

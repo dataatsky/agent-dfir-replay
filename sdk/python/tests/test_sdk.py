@@ -158,6 +158,52 @@ class TestAgentDFIRSDK(unittest.TestCase):
         with self.assertRaises(urllib.error.URLError):
             strict_client.record_snapshot({"model": "gpt-4o", "messages": []})
 
+    def test_canonical_json_normalizes_integral_floats_and_rejects_nan(self):
+        from agent_dfir.client import canonical_json_bytes, snapshot_sha256
+
+        a = {"top_p": 1.0, "temperature": 0.0, "nested": [2.0, 0.5]}
+        b = {"top_p": 1, "temperature": 0, "nested": [2, 0.5]}
+        self.assertEqual(canonical_json_bytes(a), canonical_json_bytes(b))
+        self.assertEqual(snapshot_sha256(a), snapshot_sha256(b))
+        with self.assertRaises(ValueError):
+            canonical_json_bytes({"bad": float("nan")})
+
+    def test_langchain_callback_run_id_bounded_chunks_and_error(self):
+        _MockCollectorHandler.received.clear()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockCollectorHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = DFIRClient(endpoint=f"http://127.0.0.1:{port}")
+            cb = LangChainDFIRCallback(client, model="gpt-4o", max_chunks=2)
+            cb.on_retriever_end([
+                {"content": "c1", "metadata": {"chunk_id": "c1"}},
+                {"content": "c2", "metadata": {"chunk_id": "c2"}},
+                {"content": "c3", "metadata": {"chunk_id": "c3"}},
+            ])
+            self.assertEqual(len(cb._retrieved_chunks), 2)
+            cb.on_llm_start({"name": "gpt-4o"}, ["p1"], run_id="run-1")
+            cb.on_llm_start({"name": "gpt-4o"}, ["p2"], run_id="run-2")
+            cb.on_llm_error(RuntimeError("rate limited"), run_id="run-1")
+            cb.on_llm_end({"text": "ok"}, run_id="run-2")
+            trace_posts = [b for p, _, b in _MockCollectorHandler.received if p == "/v1/traces"]
+            error_spans = [
+                sp
+                for b in trace_posts
+                for sp in b["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                if sp.get("status", {}).get("code") == 2
+            ]
+            self.assertEqual(len(error_spans), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        dead_client = DFIRClient(endpoint="http://127.0.0.1:1", timeout=0.2, drop_on_error=True)
+        self.assertEqual(dead_client.record_spans([{"trace_id": "a" * 32, "span_id": "b" * 16, "name": "x"}]), 0)
+        self.assertIsNone(parse_trace_context("ff-" + "1" * 32 + "-" + "2" * 16 + "-01", ""))
+        self.assertIsNone(parse_trace_context("00-0x" + "1" * 30 + "-" + "2" * 16 + "-01", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

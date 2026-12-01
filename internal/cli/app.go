@@ -5,6 +5,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/agent-dfir/dfir-replay/internal/config"
 	"github.com/agent-dfir/dfir-replay/internal/engine"
+	"github.com/agent-dfir/dfir-replay/internal/store"
 )
 
 const defaultStoreDir = ".forensic"
@@ -28,9 +31,10 @@ func (m *multiStringFlag) Set(val string) error {
 	return nil
 }
 
-// App encapsulates CLI dispatch and optional registered subcommands.
+// App encapsulates CLI dispatch, loaded enterprise configuration, and optional registered subcommands.
 type App struct {
 	ExtraCommands map[string]ExtraCommandHandler
+	entCfg        *config.EnterpriseConfig
 }
 
 // NewApp returns a configured CLI App.
@@ -40,23 +44,194 @@ func NewApp() *App {
 	}
 }
 
+// EnterpriseConfig returns the loaded EnterpriseConfig for the current Run invocation, if any.
+func (a *App) EnterpriseConfig() *config.EnterpriseConfig {
+	return a.entCfg
+}
+
+// StoreFlags binds standard forensic store flags onto a FlagSet.
+type StoreFlags struct {
+	StoreDir   *string
+	EncKey     *string
+	EncKeyFile *string
+	PubKey     *string
+	fs         *flag.FlagSet
+}
+
+func bindStoreFlags(fs *flag.FlagSet, includePubKey bool) *StoreFlags {
+	sf := &StoreFlags{
+		StoreDir:   fs.String("store", defaultStoreDir, "Path to forensic store directory"),
+		EncKey:     fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file"),
+		EncKeyFile: fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)"),
+		fs:         fs,
+	}
+	if includePubKey {
+		sf.PubKey = fs.String("public-key", "", "Pinned Ed25519 public key (64-char hex or path to .pub file)")
+	}
+	return sf
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	if fs == nil {
+		return false
+	}
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+// OpenStore opens a ForensicStore applying any loaded EnterpriseConfig (via ToStoreOptions)
+// merged with explicit CLI overrides, and enforces require_encrypted_cas and require_signed_spans fail-closed.
+func (a *App) OpenStore(storeDir string, storeDirExplicit bool, inlineEncKey, encKeyFile, pubKeySpec string, requireWrite bool, stderr io.Writer) (*store.ForensicStore, string, error) {
+	resolvedDir := storeDir
+	if !storeDirExplicit && a.entCfg != nil && a.entCfg.StoreDir != "" {
+		resolvedDir = a.entCfg.StoreDir
+	}
+	if resolvedDir == "" {
+		resolvedDir = defaultStoreDir
+	}
+
+	if strings.TrimSpace(inlineEncKey) != "" && stderr != nil {
+		fmt.Fprintf(stderr, "warning: --encryption-key on the command line is deprecated and visible in process listings; use DFIR_ENCRYPTION_KEY or --encryption-key-file\n")
+	}
+
+	resolvedKey, err := resolveEncryptionKey(inlineEncKey, encKeyFile)
+	if err != nil {
+		return nil, "", err
+	}
+	resolvedPubKey, err := resolvePublicKey(pubKeySpec)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var opts store.StoreOptions
+	if a.entCfg != nil {
+		entOpts, err := a.entCfg.ToStoreOptions()
+		if err != nil {
+			// Allow an explicit CLI encryption key override to satisfy require_encrypted_cas only if no other error occurred.
+			if resolvedKey == "" || !a.entCfg.Custody.RequireEncryptedCAS {
+				return nil, "", err
+			}
+			// Re-evaluate with RequireEncryptedCAS temporarily satisfied by CLI key.
+			cfgCopy := *a.entCfg
+			cfgCopy.Custody.RequireEncryptedCAS = false
+			entOpts, err = cfgCopy.ToStoreOptions()
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		opts = entOpts
+	}
+
+	if resolvedKey != "" {
+		opts.EncryptionKey = resolvedKey
+	}
+	if resolvedPubKey != "" {
+		opts.PublicKeyHex = resolvedPubKey
+	}
+	if a.entCfg != nil && a.entCfg.Retention.RequireSignedSpans {
+		opts.DisableSign = false
+	}
+
+	st, err := store.OpenWithOptions(resolvedDir, opts)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if a.entCfg != nil && a.entCfg.Custody.RequireEncryptedCAS {
+		if st.Cipher == nil && st.KMS == nil {
+			return nil, "", fmt.Errorf("enterprise policy requires encrypted CAS (custody.require_encrypted_cas=true), but no encryption cipher or KMS is active")
+		}
+	}
+	if a.entCfg != nil && a.entCfg.Retention.RequireSignedSpans {
+		if st.Signer == nil {
+			return nil, "", fmt.Errorf("enterprise policy requires signed spans (retention.require_signed_spans=true), but no custody signer is configured")
+		}
+		if requireWrite && !st.Signer.CanSign() {
+			envHint := a.entCfg.Custody.SigningKeyEnvVar
+			if envHint == "" {
+				envHint = "DFIR_SIGNING_PRIVATE_KEY"
+			}
+			return nil, "", fmt.Errorf("enterprise policy requires signed spans (retention.require_signed_spans=true), but store is in verifier-only mode (set %s)", envHint)
+		}
+	}
+
+	return st, resolvedDir, nil
+}
+
+func (a *App) openStore(sf *StoreFlags, requireWrite bool, stderr io.Writer) (*store.ForensicStore, string, error) {
+	pubKey := ""
+	if sf.PubKey != nil {
+		pubKey = *sf.PubKey
+	}
+	return a.OpenStore(*sf.StoreDir, flagWasSet(sf.fs, "store"), *sf.EncKey, *sf.EncKeyFile, pubKey, requireWrite, stderr)
+}
+
+func (a *App) resolveStoreDir(sf *StoreFlags) string {
+	if !flagWasSet(sf.fs, "store") && a.entCfg != nil && a.entCfg.StoreDir != "" {
+		return a.entCfg.StoreDir
+	}
+	if *sf.StoreDir == "" {
+		return defaultStoreDir
+	}
+	return *sf.StoreDir
+}
+
+func extractConfigFlag(args []string) (string, []string, error) {
+	var cfgPath string
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if tok == "--config" || tok == "-config" {
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requires a file path", tok)
+			}
+			cfgPath = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "--config=") {
+			cfgPath = strings.TrimPrefix(tok, "--config=")
+			continue
+		}
+		if strings.HasPrefix(tok, "-config=") {
+			cfgPath = strings.TrimPrefix(tok, "-config=")
+			continue
+		}
+		rest = append(rest, tok)
+	}
+	return cfgPath, rest, nil
+}
+
 // Run parses args and executes the requested dfir-replay subcommand, returning an OS exit code.
 func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	// Support global enterprise config via --config <file> or DFIR_CONFIG_FILE env var.
-	cfgPath := os.Getenv("DFIR_CONFIG_FILE")
-	if len(args) >= 2 && (args[0] == "--config" || args[0] == "-config") {
-		cfgPath = args[1]
-		args = args[2:]
-	} else if len(args) >= 1 && strings.HasPrefix(args[0], "--config=") {
-		cfgPath = strings.TrimPrefix(args[0], "--config=")
-		args = args[1:]
+	a.entCfg = nil
+
+	// Support global enterprise config via --config/-config <file> (before or after subcommand) or DFIR_CONFIG_FILE env var.
+	cfgPath, rest, err := extractConfigFlag(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	args = rest
+	if cfgPath == "" {
+		cfgPath = os.Getenv("DFIR_CONFIG_FILE")
 	}
 	if cfgPath != "" {
-		entCfg, err := config.Load(cfgPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
+		entCfg, loadErr := config.Load(cfgPath)
+		if loadErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", loadErr)
 			return 1
 		}
+		a.entCfg = entCfg
 		engine.SetCorporateDomains(entCfg.Policy.InternalEmailDomains, entCfg.Policy.InternalHostSuffixes)
 	}
 
@@ -68,34 +243,33 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	subcmd := args[0]
 	subArgs := args[1:]
 
-	var err error
 	switch subcmd {
 	case "trace":
-		err = a.runTrace(subArgs, stdout)
+		err = a.runTrace(subArgs, stdout, stderr)
 	case "ablate":
-		err = a.runAblate(ctx, subArgs, stdout)
+		err = a.runAblate(ctx, subArgs, stdout, stderr)
 	case "export-report":
-		err = a.runExportReport(ctx, subArgs, stdout)
+		err = a.runExportReport(ctx, subArgs, stdout, stderr)
 	case "wal-diff":
-		err = a.runWALDiff(subArgs, stdout)
+		err = a.runWALDiff(subArgs, stdout, stderr)
 	case "ingest":
-		err = a.runIngest(subArgs, stdout)
+		err = a.runIngest(subArgs, stdout, stderr)
 	case "ingest-snapshot":
-		err = a.runIngestSnapshot(subArgs, stdout)
+		err = a.runIngestSnapshot(subArgs, stdout, stderr)
 	case "keygen":
-		err = a.runKeygen(subArgs, stdout)
+		err = a.runKeygen(subArgs, stdout, stderr)
 	case "verify":
-		err = a.runVerify(subArgs, stdout)
+		err = a.runVerify(subArgs, stdout, stderr)
 	case "serve":
-		err = a.runServe(ctx, subArgs, stdout)
+		err = a.runServe(ctx, subArgs, stdout, stderr)
 	case "proxy":
-		err = a.runProxy(ctx, subArgs, stdout)
+		err = a.runProxy(ctx, subArgs, stdout, stderr)
 	case "ui":
-		err = a.runUI(ctx, subArgs, stdout)
+		err = a.runUI(ctx, subArgs, stdout, stderr)
 	case "export-siem":
-		err = a.runExportSIEM(ctx, subArgs, stdout)
+		err = a.runExportSIEM(ctx, subArgs, stdout, stderr)
 	case "eval":
-		err = a.runEval(ctx, subArgs, stdout)
+		err = a.runEval(ctx, subArgs, stdout, stderr)
 	case "version", "--version":
 		err = a.runVersion(stdout)
 	default:
@@ -109,6 +283,9 @@ func (a *App) Run(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -146,12 +323,32 @@ func atomicWriteFile(dest string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = os.Chmod(tmpPath, perm)
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := os.Rename(tmpPath, dest); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
 	return nil
+}
+
+func resolveSecretValue(inlineVal, filePath, envVar string) (string, error) {
+	if filePath != "" {
+		b, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("read secret file %s: %w", filePath, err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	if strings.TrimSpace(inlineVal) != "" {
+		return strings.TrimSpace(inlineVal), nil
+	}
+	if envVar != "" {
+		return strings.TrimSpace(os.Getenv(envVar)), nil
+	}
+	return "", nil
 }
 
 func resolveEncryptionKey(inlineKey, keyFile string) (string, error) {
@@ -170,14 +367,29 @@ func resolvePublicKey(spec string) (string, error) {
 	if spec == "" {
 		return "", nil
 	}
-	if info, err := os.Stat(spec); err == nil && !info.IsDir() {
+	info, err := os.Stat(spec)
+	if err == nil {
+		if info.IsDir() {
+			return "", fmt.Errorf("public key path %s is a directory", spec)
+		}
 		b, readErr := os.ReadFile(spec)
 		if readErr != nil {
 			return "", fmt.Errorf("read public key file %s: %w", spec, readErr)
 		}
 		return strings.TrimSpace(string(b)), nil
 	}
+	if os.IsNotExist(err) && looksLikeFilePath(spec) {
+		return "", fmt.Errorf("read public key file %s: %w", spec, err)
+	}
 	return spec, nil
+}
+
+func looksLikeFilePath(s string) bool {
+	if strings.ContainsAny(s, `/\`) {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".pub") || strings.HasSuffix(lower, ".key") || strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".txt")
 }
 
 func resolveAdapter(name string) (engine.ModelAdapter, error) {
@@ -185,13 +397,16 @@ func resolveAdapter(name string) (engine.ModelAdapter, error) {
 }
 
 // ReorderFlagsFirst places flag tokens ahead of positional arguments so Go's flag.FlagSet
-// accepts flags both before and after positional IDs. Automatically treats -h/--help as boolean.
+// accepts flags both before and after positional IDs. Automatically treats -h/--help as boolean,
+// allows flag values starting with '-', and preserves the '--' end-of-flags separator.
 func ReorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 	var flags []string
 	var pos []string
+	hasDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
+			hasDoubleDash = true
 			pos = append(pos, args[i+1:]...)
 			break
 		}
@@ -199,13 +414,16 @@ func ReorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 			flags = append(flags, tok)
 			name := strings.TrimLeft(tok, "-")
 			isBool := boolFlags[name] || name == "h" || name == "help"
-			if !strings.Contains(name, "=") && !isBool && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if !strings.Contains(name, "=") && !isBool && i+1 < len(args) && args[i+1] != "--" {
 				i++
 				flags = append(flags, args[i])
 			}
 		} else {
 			pos = append(pos, tok)
 		}
+	}
+	if hasDoubleDash {
+		flags = append(flags, "--")
 	}
 	return append(flags, pos...)
 }

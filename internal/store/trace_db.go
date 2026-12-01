@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,6 +107,9 @@ func (t *TraceDB) RecordSpan(sp schema.Span) error {
 // RecordSpans inserts a batch of OpenTelemetry spans inside a single atomic SQLite transaction.
 // Duplicate span_ids are rejected to prevent overwriting existing forensic evidence.
 func (t *TraceDB) RecordSpans(spans []schema.Span) (int, error) {
+	if t.signer != nil && !t.signer.CanSign() {
+		return 0, ErrReadOnlyStore
+	}
 	if len(spans) == 0 {
 		return 0, nil
 	}
@@ -169,8 +173,15 @@ func (t *TraceDB) RecordSpans(spans []schema.Span) (int, error) {
 	return len(spans), nil
 }
 
-// VerifySpans audits every row in otel_spans for SHA-256 content integrity and Ed25519 signatures.
+// VerifySpans audits every row in otel_spans for SHA-256 content integrity, Ed25519 signatures,
+// and intact SQLite append-only immutability triggers.
 func (t *TraceDB) VerifySpans() (int, error) {
+	if err := verifyImmutabilityTriggers(t.db, "otel_spans", map[string]string{
+		"trg_otel_spans_no_update": "BEFORE UPDATE",
+		"trg_otel_spans_no_delete": "BEFORE DELETE",
+	}); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrTamperedSpan, err)
+	}
 	rows, err := sqlite.QueryJSON[spanRow](t.db, `SELECT * FROM otel_spans ORDER BY rowid ASC;`)
 	if err != nil {
 		return 0, err
@@ -203,11 +214,57 @@ func computeSpanHash(
 	tainted bool,
 	snapshotRef, attrsJSON string,
 ) string {
-	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%t|%s|%s",
-		spanID, traceID, parentSpanID, name, startStr, endStr, status, trustLevel, tainted, snapshotRef, attrsJSON,
+	return lengthPrefixedHash("otel_span.v2",
+		spanID, traceID, parentSpanID, name, startStr, endStr, status, trustLevel,
+		strconv.FormatBool(tainted), snapshotRef, attrsJSON,
 	)
-	sum := sha256.Sum256([]byte(payload))
+}
+
+func lengthPrefixedHash(version string, fields ...string) string {
+	var b strings.Builder
+	b.WriteString(version)
+	for _, f := range fields {
+		b.WriteByte('|')
+		b.WriteString(strconv.Itoa(len(f)))
+		b.WriteByte(':')
+		b.WriteString(f)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
+}
+
+func verifyImmutabilityTriggers(db *sqlite.DB, tableName string, required map[string]string) error {
+	type triggerRow struct {
+		Name string `json:"name"`
+		SQL  string `json:"sql"`
+	}
+	query := fmt.Sprintf(
+		`SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = %s;`,
+		sqlite.Text(tableName),
+	)
+	rows, err := sqlite.QueryJSON[triggerRow](db, query)
+	if err != nil {
+		return fmt.Errorf("inspect sqlite_master triggers for %s: %w", tableName, err)
+	}
+	found := make(map[string]string, len(rows))
+	for _, r := range rows {
+		found[r.Name] = strings.ToUpper(r.SQL)
+	}
+	for trigName, expectedOp := range required {
+		trigSQL, ok := found[trigName]
+		if !ok {
+			return fmt.Errorf("missing required immutability trigger %s on %s", trigName, tableName)
+		}
+		if !strings.Contains(trigSQL, expectedOp) || !strings.Contains(trigSQL, "RAISE(ABORT") {
+			return fmt.Errorf("tampered immutability trigger %s on %s", trigName, tableName)
+		}
+	}
+	return nil
+}
+
+func escapeLikePrefix(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 // GetSpan fetches a single Span by exact span_id (or unambiguous prefix >= 8 chars).
@@ -219,8 +276,13 @@ func (t *TraceDB) GetSpan(spanID string) (schema.Span, error) {
 		return schema.Span{}, err
 	}
 	if len(rows) == 0 && len(spanID) >= 8 {
-		likePattern := spanID + "%"
-		prefixQuery := fmt.Sprintf(`SELECT * FROM otel_spans WHERE span_id LIKE %s LIMIT 2;`, sqlite.Text(likePattern))
+		likePattern := escapeLikePrefix(spanID) + "%"
+		prefixQuery := fmt.Sprintf(
+			`SELECT * FROM otel_spans WHERE span_id LIKE %s ESCAPE '\' AND substr(span_id, 1, %d) = %s LIMIT 2;`,
+			sqlite.Text(likePattern),
+			len([]rune(spanID)),
+			sqlite.Text(spanID),
+		)
 		rows, err = sqlite.QueryJSON[spanRow](t.db, prefixQuery)
 		if err != nil {
 			return schema.Span{}, err
@@ -244,10 +306,24 @@ func (t *TraceDB) GetTraceSpans(traceID string) ([]schema.Span, error) {
 		return nil, err
 	}
 	if len(rows) == 0 && len(traceID) >= 8 {
-		prefixQuery := fmt.Sprintf(`SELECT * FROM otel_spans WHERE trace_id LIKE %s ORDER BY start_time ASC, rowid ASC;`, sqlite.Text(traceID+"%"))
+		likePattern := escapeLikePrefix(traceID) + "%"
+		prefixQuery := fmt.Sprintf(
+			`SELECT * FROM otel_spans WHERE trace_id LIKE %s ESCAPE '\' AND substr(trace_id, 1, %d) = %s ORDER BY start_time ASC, rowid ASC;`,
+			sqlite.Text(likePattern),
+			len([]rune(traceID)),
+			sqlite.Text(traceID),
+		)
 		rows, err = sqlite.QueryJSON[spanRow](t.db, prefixQuery)
 		if err != nil {
 			return nil, err
+		}
+		if len(rows) > 1 {
+			firstTrace := rows[0].TraceID
+			for _, r := range rows[1:] {
+				if r.TraceID != firstTrace {
+					return nil, fmt.Errorf("ambiguous trace_id prefix %q matched multiple traces", traceID)
+				}
+			}
 		}
 	}
 	return decodeSpanRows(rows)

@@ -32,18 +32,19 @@ LABEL org.opencontainers.image.title="agent-dfir-replay" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
 RUN apk add --no-cache sqlite ca-certificates && \
-    adduser -D -u 10001 dfir
+    adduser -D -u 10001 dfir && \
+    mkdir -p /work /work/.forensic && \
+    chown -R dfir:dfir /work
 
-USER dfir
 WORKDIR /work
+USER dfir
 
 COPY --from=builder /out/dfir-replay /usr/local/bin/dfir-replay
 COPY --from=builder /out/scenario-poisoning /usr/local/bin/scenario-poisoning
 
 EXPOSE 4318 8080 8090
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD ["/usr/local/bin/dfir-replay", "version"]
+# Note: For long-running `serve` / `ui` deployments, configure an orchestrator HTTP probe on /healthz.
 
 ENTRYPOINT ["dfir-replay"]
 CMD ["--help"]

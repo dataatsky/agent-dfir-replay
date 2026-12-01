@@ -5,11 +5,16 @@ package ui
 
 import (
 	"context"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,10 +26,23 @@ import (
 //go:embed assets/index.html
 var indexHTML []byte
 
+//go:embed assets/app.js
+var appJS []byte
+
+//go:embed assets/style.css
+var styleCSS []byte
+
+const (
+	strictCSP         = "default-src 'self'"
+	defaultTraceLimit = 100
+	maxTraceListLimit = 500
+)
+
 // Config configures the embedded Forensic Case Explorer HTTP server.
 type Config struct {
 	ListenAddr     string
 	DefaultAdapter string
+	AuthToken      string // Optional Bearer token required on /api/* routes when non-empty
 }
 
 // Server serves the embedded Web Case Explorer UI and forensic JSON API.
@@ -48,12 +66,14 @@ func NewServer(st *store.ForensicStore, cfg Config) *Server {
 		mux:   http.NewServeMux(),
 	}
 	s.mux.HandleFunc("GET /", s.handleIndex)
-	s.mux.HandleFunc("GET /api/summary", s.handleSummary)
-	s.mux.HandleFunc("GET /api/traces", s.handleListTraces)
-	s.mux.HandleFunc("GET /api/traces/{id}", s.handleGetTrace)
-	s.mux.HandleFunc("GET /api/snapshots/{hash}", s.handleGetSnapshot)
-	s.mux.HandleFunc("GET /api/verify", s.handleVerify)
-	s.mux.HandleFunc("POST /api/ablate", s.handleAblate)
+	s.mux.HandleFunc("GET /app.js", s.handleAppJS)
+	s.mux.HandleFunc("GET /style.css", s.handleStyleCSS)
+	s.mux.HandleFunc("GET /api/summary", s.withAPIGuards(s.handleSummary))
+	s.mux.HandleFunc("GET /api/traces", s.withAPIGuards(s.handleListTraces))
+	s.mux.HandleFunc("GET /api/traces/{id}", s.withAPIGuards(s.handleGetTrace))
+	s.mux.HandleFunc("GET /api/snapshots/{hash}", s.withAPIGuards(s.handleGetSnapshot))
+	s.mux.HandleFunc("GET /api/verify", s.withAPIGuards(s.handleVerify))
+	s.mux.HandleFunc("POST /api/ablate", s.withAPIGuards(s.handleAblate))
 	return s
 }
 
@@ -89,16 +109,111 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", strictCSP)
+}
+
+func (s *Server) withAPIGuards(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+
+		// DNS-rebinding defense: when listening on loopback, reject non-loopback Host headers.
+		if !s.isAllowedHost(r.Host) {
+			writeErr(w, http.StatusForbidden, "forbidden: invalid host header")
+			return
+		}
+
+		// Cross-site / CSRF defense via Sec-Fetch-Site and Origin validation.
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeErr(w, http.StatusForbidden, "forbidden: cross-site request rejected")
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isSameOrigin(origin, r.Host) {
+				writeErr(w, http.StatusForbidden, "forbidden: cross-origin request rejected")
+				return
+			}
+		}
+
+		// Optional Bearer token authentication.
+		if s.cfg.AuthToken != "" {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.AuthToken)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="dfir-ui"`)
+				writeErr(w, http.StatusUnauthorized, "unauthorized: missing or invalid bearer token")
+				return
+			}
+		}
+
+		next(w, r)
+	}
+}
+
+func (s *Server) isAllowedHost(reqHost string) bool {
+	if reqHost == "" {
+		return true
+	}
+	listenHost := extractHostOnly(s.cfg.ListenAddr)
+	if !isLoopbackHost(listenHost) {
+		return true
+	}
+	h := extractHostOnly(reqHost)
+	return isLoopbackHost(h)
+}
+
+func isSameOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if reqHost == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func extractHostOnly(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return strings.ToLower(strings.Trim(h, "[]"))
+	}
+	return strings.ToLower(strings.Trim(hostport, "[]"))
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+	setSecurityHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(indexHTML)
+}
+
+func (s *Server) handleAppJS(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	setSecurityHeaders(w)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(appJS)
+}
+
+func (s *Server) handleStyleCSS(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	setSecurityHeaders(w)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(styleCSS)
 }
 
 func (s *Server) handleSummary(w http.ResponseWriter, _ *http.Request) {
@@ -118,7 +233,6 @@ func (s *Server) handleSummary(w http.ResponseWriter, _ *http.Request) {
 		encMode = "aes-256-gcm-envelope"
 	}
 	writeOK(w, map[string]any{
-		"store_dir":       s.store.RootDir,
 		"trace_count":     len(traceIDs),
 		"signer_key_id":   keyID,
 		"encryption_mode": encMode,
@@ -126,12 +240,39 @@ func (s *Server) handleSummary(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleListTraces(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	ids, err := s.store.Traces.ListTraceIDs()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	limit := defaultTraceLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, parseErr := strconv.Atoi(rawLimit); parseErr == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > maxTraceListLimit {
+		limit = maxTraceListLimit
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		if parsed, parseErr := strconv.Atoi(rawOffset); parseErr == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+
+	total := len(ids)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	pageIDs := ids[offset:end]
+
 	walker := engine.NewTaintWalker(s.store.Traces, s.store.WAL)
 	type traceSummary struct {
 		TraceID       string    `json:"trace_id"`
@@ -141,8 +282,8 @@ func (s *Server) handleListTraces(w http.ResponseWriter, _ *http.Request) {
 		PivotSpanID   string    `json:"pivot_span_id,omitempty"`
 		FirstSeen     time.Time `json:"first_seen"`
 	}
-	out := make([]traceSummary, 0, len(ids))
-	for _, id := range ids {
+	out := make([]traceSummary, 0, len(pageIDs))
+	for _, id := range pageIDs {
 		spans, err := s.store.Traces.GetTraceSpans(id)
 		if err != nil {
 			continue
@@ -163,7 +304,12 @@ func (s *Server) handleListTraces(w http.ResponseWriter, _ *http.Request) {
 		}
 		out = append(out, item)
 	}
-	writeOK(w, map[string]any{"traces": out})
+	writeOK(w, map[string]any{
+		"traces": out,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	})
 }
 
 func (s *Server) handleGetTrace(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +372,12 @@ func (s *Server) handleVerify(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleAblate(w http.ResponseWriter, r *http.Request) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		writeErr(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	defer func() { _ = r.Body.Close() }()
 

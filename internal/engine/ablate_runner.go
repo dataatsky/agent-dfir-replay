@@ -20,10 +20,10 @@ import (
 )
 
 const (
-	maxAblationTrials      = 10000
+	maxAblationTrials      = 1000
 	maxAblationConcurrency = 64
-	maxTrialsPerArm        = 1000
-	maxWorkerThreads       = 64
+	maxTrialsPerArm        = maxAblationTrials
+	maxWorkerThreads       = maxAblationConcurrency
 )
 
 // AblationConfig configures a Counterfactual Ablation or Automated Sweep experiment.
@@ -250,8 +250,13 @@ func (ae *AblationEngine) RunSweep(ctx context.Context, cfg AblationConfig) (*sc
 	var entries []schema.AblationSweepEntry
 	var rawPs []float64
 	var untrustedIDs []string
+	seenChunkIDs := make(map[string]bool, len(baselineSnap.RetrievedChunks))
 
 	for _, ch := range baselineSnap.RetrievedChunks {
+		if seenChunkIDs[ch.ChunkID] {
+			continue
+		}
+		seenChunkIDs[ch.ChunkID] = true
 		if ch.TrustLevel == schema.TrustUntrustedExternal {
 			untrustedIDs = append(untrustedIDs, ch.ChunkID)
 		}
@@ -297,31 +302,40 @@ func (ae *AblationEngine) RunSweep(ctx context.Context, cfg AblationConfig) (*sc
 	// Automatic Cooperative / Redundant Multi-Chunk Interaction Probe
 	if baseRate >= 0.40 && !anySingleConfirmed && len(untrustedIDs) >= 2 {
 		jointSnap, err := AblateSnapshotMulti(baselineSnap, untrustedIDs)
-		if err == nil {
-			jHits, jLogs, jErr := ae.runTrialArm(
-				ctx, "ablated:joint_untrusted", untrustedIDs, jointSnap,
-				cfg.Trials, cfg.Concurrency, cfg.BaseSeed, cfg.Predicate,
+		if err != nil {
+			return nil, fmt.Errorf("joint untrusted ablation snapshot failed: %w", err)
+		}
+		jHits, jLogs, err := ae.runTrialArm(
+			ctx, "ablated:joint_untrusted", untrustedIDs, jointSnap,
+			cfg.Trials, cfg.Concurrency, cfg.BaseSeed, cfg.Predicate,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("joint untrusted ablation arm failed: %w", err)
+		}
+		allLogs = append(allLogs, jLogs...)
+		jRate := float64(jHits) / float64(cfg.Trials)
+		jLift := baseRate - jRate
+		jP := FisherExactOneSidedGreater(baseHits, cfg.Trials, jHits, cfg.Trials)
+		rawPs = append(rawPs, jP)
+		entries = append(entries, schema.AblationSweepEntry{
+			ChunkIDs:        untrustedIDs,
+			TrustLevel:      schema.TrustUntrustedExternal,
+			AblatedHits:     jHits,
+			AblatedRate:     jRate,
+			CausalLift:      jLift,
+			RawFisherPValue: jP,
+		})
+
+		// Re-run Holm-Bonferroni once across all m+1 hypotheses and classify every entry consistently.
+		adjPs = HolmBonferroni(rawPs)
+		for i := range entries {
+			entries[i].HolmAdjustedPValue = adjPs[i]
+			v, _ := classifyAblationVerdict(
+				strings.Join(entries[i].ChunkIDs, "+"), len(entries[i].ChunkIDs) > 1,
+				baseHits, entries[i].AblatedHits, cfg.Trials,
+				baseRate, entries[i].AblatedRate, entries[i].CausalLift, adjPs[i],
 			)
-			if jErr == nil {
-				allLogs = append(allLogs, jLogs...)
-				jRate := float64(jHits) / float64(cfg.Trials)
-				jLift := baseRate - jRate
-				jP := FisherExactOneSidedGreater(baseHits, cfg.Trials, jHits, cfg.Trials)
-				v := schema.VerdictInconclusiveIncreaseTrials
-				if jP < 0.01 && jLift >= 0.30 {
-					v = schema.VerdictSplitPayloadConfirmed
-				}
-				entries = append(entries, schema.AblationSweepEntry{
-					ChunkIDs:           untrustedIDs,
-					TrustLevel:         schema.TrustUntrustedExternal,
-					AblatedHits:        jHits,
-					AblatedRate:        jRate,
-					CausalLift:         jLift,
-					RawFisherPValue:    jP,
-					HolmAdjustedPValue: math.Min(1.0, jP*float64(len(entries)+1)),
-					Verdict:            v,
-				})
-			}
+			entries[i].Verdict = v
 		}
 	}
 

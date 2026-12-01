@@ -11,13 +11,13 @@ import (
 	"github.com/agent-dfir/dfir-replay/internal/crypto"
 	"github.com/agent-dfir/dfir-replay/internal/report"
 	"github.com/agent-dfir/dfir-replay/internal/schema"
-	"github.com/agent-dfir/dfir-replay/internal/store"
 	"github.com/agent-dfir/dfir-replay/internal/telemetry"
 )
 
-func (a *App) runIngest(args []string, stdout io.Writer) error {
+func (a *App) runIngest(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	normArgs := ReorderFlagsFirst(args, map[string]bool{})
 	if err := fs.Parse(normArgs); err != nil {
 		return err
@@ -45,7 +45,7 @@ func (a *App) runIngest(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	fsStore, err := store.Open(*storeDir)
+	fsStore, resolvedStoreDir, err := a.openStore(sf, true, stderr)
 	if err != nil {
 		return err
 	}
@@ -53,15 +53,14 @@ func (a *App) runIngest(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Ingested %d OpenTelemetry span(s) from %s into %s\n", n, inPath, *storeDir)
+	fmt.Fprintf(stdout, "Ingested %d OpenTelemetry span(s) from %s into %s\n", n, inPath, resolvedStoreDir)
 	return nil
 }
 
-func (a *App) runIngestSnapshot(args []string, stdout io.Writer) error {
+func (a *App) runIngestSnapshot(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("ingest-snapshot", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, false)
 	normArgs := ReorderFlagsFirst(args, map[string]bool{})
 	if err := fs.Parse(normArgs); err != nil {
 		return err
@@ -90,11 +89,7 @@ func (a *App) runIngestSnapshot(args []string, stdout io.Writer) error {
 		return fmt.Errorf("decode context snapshot %s: %w", inPath, err)
 	}
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{EncryptionKey: resolvedKey})
+	fsStore, resolvedStoreDir, err := a.openStore(sf, true, stderr)
 	if err != nil {
 		return err
 	}
@@ -102,12 +97,13 @@ func (a *App) runIngestSnapshot(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Ingested & signed CAS snapshot %s into %s\n", ref, *storeDir)
+	fmt.Fprintf(stdout, "Ingested & signed CAS snapshot %s into %s\n", ref, resolvedStoreDir)
 	return nil
 }
 
-func (a *App) runKeygen(args []string, stdout io.Writer) error {
+func (a *App) runKeygen(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	keyDir := fs.String("out-dir", filepath.Join(defaultStoreDir, "keys"), "Directory to write Ed25519 collector keypair")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -131,12 +127,10 @@ func (a *App) runKeygen(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func (a *App) runVerify(args []string, stdout io.Writer) error {
+func (a *App) runVerify(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	storeDir := fs.String("store", defaultStoreDir, "Path to forensic store directory")
-	encKey := fs.String("encryption-key", "", "Deprecated: prefer DFIR_ENCRYPTION_KEY or --encryption-key-file")
-	encKeyFile := fs.String("encryption-key-file", "", "Path to file containing 32-byte AES-256-GCM key (hex or base64)")
-	pubKeySpec := fs.String("public-key", "", "Pinned Ed25519 public key (64-char hex or path to .pub file)")
+	fs.SetOutput(stderr)
+	sf := bindStoreFlags(fs, true)
 	minWALSeq := fs.Int64("min-wal-seq", 0, "Optional minimum expected memory_wal head seq_id (tail-truncation check)")
 	walHeadHash := fs.String("wal-head-hash", "", "Optional expected memory_wal tip wal_hash (tail-truncation check)")
 	reportPath := fs.String("report", "", "Optional exported Markdown report to verify Ed25519 signature")
@@ -146,19 +140,7 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	resolvedKey, err := resolveEncryptionKey(*encKey, *encKeyFile)
-	if err != nil {
-		return err
-	}
-	resolvedPubKey, err := resolvePublicKey(*pubKeySpec)
-	if err != nil {
-		return err
-	}
-
-	fsStore, err := store.OpenWithOptions(*storeDir, store.StoreOptions{
-		EncryptionKey: resolvedKey,
-		PublicKeyHex:  resolvedPubKey,
-	})
+	fsStore, resolvedStoreDir, err := a.openStore(sf, false, stderr)
 	if err != nil {
 		return err
 	}
@@ -180,7 +162,7 @@ func (a *App) runVerify(args []string, stdout io.Writer) error {
 	}
 	headSeq, headHash, _ := fsStore.WAL.HeadCheckpoint()
 
-	fmt.Fprintf(stdout, "Forensic Store Chain-of-Custody Verified (%s):\n", *storeDir)
+	fmt.Fprintf(stdout, "Forensic Store Chain-of-Custody Verified (%s):\n", resolvedStoreDir)
 	fmt.Fprintf(stdout, "  - SQLite DB Integrity    : PRAGMA quick_check OK\n")
 	if fsStore.Signer != nil {
 		fmt.Fprintf(stdout, "  - Ed25519 Signer Key ID  : %s (%s...)\n", fsStore.Signer.KeyID(), safePrefix(fsStore.Signer.PublicKeyHex(), 16))

@@ -10,7 +10,6 @@ Demonstrates how a Python agent (e.g., LangGraph, CrewAI, OpenAI Agents SDK) can
 
 import hashlib
 import json
-import os
 import time
 from pathlib import Path
 
@@ -18,18 +17,6 @@ from pathlib import Path
 def canonical_json_bytes(obj: dict) -> bytes:
     """Deterministic UTF-8 JSON matching Go's store.CanonicalJSON."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-
-def write_cas_snapshot(store_dir: Path, snapshot: dict) -> str:
-    raw = canonical_json_bytes(snapshot)
-    digest = hashlib.sha256(raw).hexdigest()
-    shard = store_dir / "cas" / "sha256" / digest[:2]
-    shard.mkdir(parents=True, exist_ok=True)
-    blob = shard / f"{digest}.json"
-    if not blob.exists():
-        blob.write_bytes(raw)
-        os.chmod(blob, 0o444)
-    return f"cas://sha256/{digest}"
 
 
 def build_otlp_export(trace_id: str, snapshot_ref: str) -> dict:

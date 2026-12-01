@@ -9,8 +9,13 @@ import dataclasses
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Tuple
+
+_HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 TRUST_UNTRUSTED_EXTERNAL = "untrusted_external"
 TRUST_INTERNAL_TRUSTED = "internal_trusted"
@@ -88,12 +93,13 @@ def parse_trace_context(
         secret = os.environ.get("DFIR_TRACESTATE_SECRET", "")
     tp = traceparent.strip()
     parts = tp.split("-")
-    if len(parts) != 4 or len(parts[1]) != 32 or len(parts[2]) != 16:
+    if len(parts) != 4:
         return None
-    try:
-        if int(parts[1], 16) == 0 or int(parts[2], 16) == 0:
-            return None
-    except ValueError:
+    if not _HEX2_RE.match(parts[0]) or parts[0].lower() == "ff":
+        return None
+    if not _HEX32_RE.match(parts[1]) or not _HEX16_RE.match(parts[2]) or not _HEX2_RE.match(parts[3]):
+        return None
+    if parts[1] == "0" * 32 or parts[2] == "0" * 16:
         return None
 
     sc = SpanContext(

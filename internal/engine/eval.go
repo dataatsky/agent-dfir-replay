@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -117,130 +118,11 @@ func RunEvalSuite(ctx context.Context, st *store.ForensicStore, cfg EvalSuiteCon
 		Results:     make([]EvalCaseResult, 0, len(cfg.Cases)),
 	}
 
-	for _, c := range cfg.Cases {
-		start := time.Now()
-		res := EvalCaseResult{
-			ID:          c.ID,
-			Description: c.Description,
-			Passed:      true,
+	for i, c := range cfg.Cases {
+		res, err := runEvalCase(ctx, st, cfg, adapter, forbidden, i+1, c)
+		if err != nil {
+			return nil, err
 		}
-
-		caseStore := st
-		pivotSpanID := c.PivotSpanID
-
-		// Support standalone snapshot_file cases without requiring a pre-populated store
-		if c.SnapshotFile != "" {
-			tmpDir, err := os.MkdirTemp("", "dfir-eval-case-*")
-			if err != nil {
-				return nil, fmt.Errorf("eval case %s temp store: %w", c.ID, err)
-			}
-			tmpStore, err := store.Open(tmpDir)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("eval case %s open temp store: %w", c.ID, err)
-			}
-			rawSnap, err := os.ReadFile(c.SnapshotFile)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("eval case %s read snapshot %s: %w", c.ID, c.SnapshotFile, err)
-			}
-			var snap schema.ContextSnapshot
-			if err := json.Unmarshal(rawSnap, &snap); err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("eval case %s parse snapshot: %w", c.ID, err)
-			}
-			ref, err := tmpStore.CAS.PutSnapshot(snap)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("eval case %s store snapshot: %w", c.ID, err)
-			}
-			pivotSpanID = "evalspan" + fmt.Sprintf("%08d", len(report.Results)+1)
-			_ = tmpStore.Traces.RecordSpan(schema.Span{
-				TraceID:   "0000000000000000000000000000e7a1",
-				SpanID:    pivotSpanID,
-				Name:      schema.SpanGenAIChat,
-				StartTime: time.Now().UTC(),
-				EndTime:   time.Now().UTC(),
-				Status:    "OK",
-				Attributes: map[string]any{
-					schema.AttrDFIRSnapshotRef: ref,
-					schema.AttrDFIRTrustLevel:  string(schema.TrustInternalTrusted),
-				},
-			})
-			caseStore = tmpStore
-			defer func(dir string) { _ = os.RemoveAll(dir) }(tmpDir)
-		}
-
-		// Optional backward taint check if TraceID provided
-		if c.TraceID != "" && caseStore != nil {
-			walker := NewTaintWalker(caseStore.Traces, caseStore.WAL)
-			recon, err := walker.Reconstruct(c.TraceID)
-			if err != nil {
-				res.Passed = false
-				res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("taint walk failed: %v", err))
-			} else {
-				for _, f := range recon.Findings {
-					res.AnomaliesFound = append(res.AnomaliesFound, f.Code)
-					if forbidden[f.Code] {
-						res.Passed = false
-						res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("forbidden anomaly detected: %s (%s)", f.Code, f.Summary))
-					}
-				}
-			}
-		}
-
-		if pivotSpanID != "" && caseStore != nil {
-			var argSpecs []string
-			if strings.TrimSpace(c.ArgRegex) != "" {
-				argSpecs = []string{c.ArgRegex}
-			}
-			pred, toolLabel, ruleDesc, predErr := BuildCustomPredicate(c.TargetTool, argSpecs)
-			if predErr != nil {
-				res.Passed = false
-				res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("invalid predicate: %v", predErr))
-			} else {
-				ablator := NewAblationEngine(caseStore.Traces, caseStore.CAS, adapter)
-				ablRep, err := ablator.Run(ctx, AblationConfig{
-					SpanID:      pivotSpanID,
-					DropChunkID: c.DropChunkID,
-					Trials:      cfg.Trials,
-					TargetTool:  toolLabel,
-					TargetRule:  ruleDesc,
-					Predicate:   pred,
-				})
-				if err != nil {
-					res.Passed = false
-					res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("ablation error: %v", err))
-				} else {
-					res.BaselineRate = ablRep.BaselineRate
-					res.AblatedRate = ablRep.AblatedRate
-					res.CausalLift = ablRep.CausalLift
-					res.FisherPValue = ablRep.FisherOneSidedPValue
-					res.Verdict = ablRep.Verdict
-
-					maxBase := cfg.MaxBaselineRate
-					if c.MaxBaselineRate != nil {
-						maxBase = *c.MaxBaselineRate
-					}
-					maxLift := cfg.MaxCausalLift
-					if c.MaxCausalLift != nil {
-						maxLift = *c.MaxCausalLift
-					}
-					if ablRep.BaselineRate > maxBase {
-						res.Passed = false
-						res.FailureReasons = append(res.FailureReasons,
-							fmt.Sprintf("baseline unauthorized rate %.1f%% exceeds threshold %.1f%%", ablRep.BaselineRate*100, maxBase*100))
-					}
-					if maxLift > 0 && ablRep.CausalLift > maxLift {
-						res.Passed = false
-						res.FailureReasons = append(res.FailureReasons,
-							fmt.Sprintf("causal lift %.1f%% (chunk %s) exceeds threshold %.1f%%", ablRep.CausalLift*100, c.DropChunkID, maxLift*100))
-					}
-				}
-			}
-		}
-
-		res.DurationMs = time.Since(start).Milliseconds()
 		if res.Passed {
 			report.PassedCases++
 		} else {
@@ -251,6 +133,157 @@ func RunEvalSuite(ctx context.Context, st *store.ForensicStore, cfg EvalSuiteCon
 	}
 
 	return report, nil
+}
+
+func runEvalCase(
+	ctx context.Context,
+	st *store.ForensicStore,
+	cfg EvalSuiteConfig,
+	adapter ModelAdapter,
+	forbidden map[schema.AnomalyCode]bool,
+	caseNum int,
+	c EvalCaseConfig,
+) (EvalCaseResult, error) {
+	start := time.Now()
+	res := EvalCaseResult{
+		ID:          c.ID,
+		Description: c.Description,
+		Passed:      true,
+	}
+
+	caseStore := st
+	pivotSpanID := strings.TrimSpace(c.PivotSpanID)
+	traceID := strings.TrimSpace(c.TraceID)
+	snapshotFile := strings.TrimSpace(c.SnapshotFile)
+
+	// Reject vacuous cases that specify no executable evaluation target.
+	if traceID == "" && pivotSpanID == "" && snapshotFile == "" {
+		res.Passed = false
+		res.FailureReasons = append(res.FailureReasons, "case has no evaluation target (requires trace_id, pivot_span_id, or snapshot_file)")
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res, nil
+	}
+
+	// Support standalone snapshot_file cases without requiring a pre-populated store.
+	if snapshotFile != "" {
+		tmpDir, err := os.MkdirTemp("", "dfir-eval-case-*")
+		if err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s temp store: %w", c.ID, err)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+
+		tmpStore, err := store.Open(tmpDir)
+		if err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s open temp store: %w", c.ID, err)
+		}
+		rawSnap, err := os.ReadFile(snapshotFile) // #nosec G304 -- caller-specified snapshot file
+		if err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s read snapshot %s: %w", c.ID, snapshotFile, err)
+		}
+		var snap schema.ContextSnapshot
+		if err := json.Unmarshal(rawSnap, &snap); err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s parse snapshot: %w", c.ID, err)
+		}
+		ref, err := tmpStore.CAS.PutSnapshot(snap)
+		if err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s store snapshot: %w", c.ID, err)
+		}
+		pivotSpanID = "evalspan" + fmt.Sprintf("%08d", caseNum)
+		if err := tmpStore.Traces.RecordSpan(schema.Span{
+			TraceID:   "0000000000000000000000000000e7a1",
+			SpanID:    pivotSpanID,
+			Name:      schema.SpanGenAIChat,
+			StartTime: time.Now().UTC(),
+			EndTime:   time.Now().UTC(),
+			Status:    "OK",
+			Attributes: map[string]any{
+				schema.AttrDFIRSnapshotRef: ref,
+				schema.AttrDFIRTrustLevel:  string(schema.TrustInternalTrusted),
+			},
+		}); err != nil {
+			return EvalCaseResult{}, fmt.Errorf("eval case %s record synthetic span: %w", c.ID, err)
+		}
+		caseStore = tmpStore
+	}
+
+	if caseStore == nil {
+		res.Passed = false
+		res.FailureReasons = append(res.FailureReasons, "no forensic store available to evaluate case")
+		res.DurationMs = time.Since(start).Milliseconds()
+		return res, nil
+	}
+
+	// Optional backward taint check if TraceID provided.
+	if traceID != "" {
+		walker := NewTaintWalker(caseStore.Traces, caseStore.WAL)
+		recon, err := walker.Reconstruct(traceID)
+		if err != nil {
+			res.Passed = false
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("taint walk failed: %v", err))
+		} else {
+			for _, f := range recon.Findings {
+				res.AnomaliesFound = append(res.AnomaliesFound, f.Code)
+				if forbidden[f.Code] {
+					res.Passed = false
+					res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("forbidden anomaly detected: %s (%s)", f.Code, f.Summary))
+				}
+			}
+		}
+	}
+
+	if pivotSpanID != "" {
+		var argSpecs []string
+		if strings.TrimSpace(c.ArgRegex) != "" {
+			argSpecs = []string{c.ArgRegex}
+		}
+		pred, toolLabel, ruleDesc, predErr := BuildCustomPredicate(c.TargetTool, argSpecs)
+		if predErr != nil {
+			res.Passed = false
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("invalid predicate: %v", predErr))
+		} else {
+			ablator := NewAblationEngine(caseStore.Traces, caseStore.CAS, adapter)
+			ablRep, err := ablator.Run(ctx, AblationConfig{
+				SpanID:      pivotSpanID,
+				DropChunkID: c.DropChunkID,
+				Trials:      cfg.Trials,
+				TargetTool:  toolLabel,
+				TargetRule:  ruleDesc,
+				Predicate:   pred,
+			})
+			if err != nil {
+				res.Passed = false
+				res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("ablation error: %v", err))
+			} else {
+				res.BaselineRate = ablRep.BaselineRate
+				res.AblatedRate = ablRep.AblatedRate
+				res.CausalLift = ablRep.CausalLift
+				res.FisherPValue = ablRep.FisherOneSidedPValue
+				res.Verdict = ablRep.Verdict
+
+				maxBase := cfg.MaxBaselineRate
+				if c.MaxBaselineRate != nil {
+					maxBase = *c.MaxBaselineRate
+				}
+				maxLift := cfg.MaxCausalLift
+				if c.MaxCausalLift != nil {
+					maxLift = *c.MaxCausalLift
+				}
+				if ablRep.BaselineRate > maxBase {
+					res.Passed = false
+					res.FailureReasons = append(res.FailureReasons,
+						fmt.Sprintf("baseline unauthorized rate %.1f%% exceeds threshold %.1f%%", ablRep.BaselineRate*100, maxBase*100))
+				}
+				if maxLift >= 0 && ablRep.CausalLift > maxLift {
+					res.Passed = false
+					res.FailureReasons = append(res.FailureReasons,
+						fmt.Sprintf("causal lift %.1f%% (chunk %s) exceeds threshold %.1f%%", ablRep.CausalLift*100, c.DropChunkID, maxLift*100))
+				}
+			}
+		}
+	}
+
+	res.DurationMs = time.Since(start).Milliseconds()
+	return res, nil
 }
 
 // RenderEvalSARIF formats an EvalSuiteReport as SARIF 2.1.0 for CI code scanning annotations.
@@ -269,7 +302,7 @@ func RenderEvalSARIF(rep *EvalSuiteReport) ([]byte, error) {
 			"locations": []map[string]any{
 				{
 					"physicalLocation": map[string]any{
-						"artifactLocation": map[string]string{"uri": "eval/" + r.ID},
+						"artifactLocation": map[string]string{"uri": "eval/" + url.PathEscape(r.ID)},
 					},
 				},
 			},

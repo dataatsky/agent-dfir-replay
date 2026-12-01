@@ -8,22 +8,53 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/agent-dfir/dfir-replay/internal/store"
 	"github.com/agent-dfir/dfir-replay/lab"
 )
 
+func safeCleanStoreDir(dir string) error {
+	cleaned := filepath.Clean(dir)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || cleaned == string(filepath.Separator) {
+		return fmt.Errorf("refusing to clean unsafe store path %q", dir)
+	}
+	info, err := os.Stat(cleaned)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("refusing to clean non-directory path %q", cleaned)
+	}
+	entries, err := os.ReadDir(cleaned)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		if _, dbErr := os.Stat(filepath.Join(cleaned, "forensic.db")); os.IsNotExist(dbErr) {
+			return fmt.Errorf("refusing to clean non-empty directory %q without forensic.db (pass --clean=false)", cleaned)
+		}
+	}
+	return os.RemoveAll(cleaned)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	storeDir := flag.String("store", ".forensic", "Forensic evidence store directory")
-	clean := flag.Bool("clean", true, "Remove existing store directory before simulation")
+	clean := flag.Bool("clean", true, "Remove existing forensic store directory before simulation")
 	flag.Parse()
 
 	if *clean {
-		_ = os.RemoveAll(*storeDir)
+		if err := safeCleanStoreDir(*storeDir); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to clean forensic store: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	fsStore, err := store.Open(*storeDir)
