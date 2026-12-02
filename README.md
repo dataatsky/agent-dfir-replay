@@ -25,6 +25,7 @@
   <a href="#-enterprise-ready-out-of-the-box"><strong>Enterprise</strong></a> &nbsp;·&nbsp;
   <a href="#-threat-model--multi-tenant-isolation"><strong>Threat Model &amp; Isolation</strong></a> &nbsp;·&nbsp;
   <a href="docs/tutorial.md"><strong>Hands-On Tutorial</strong></a> &nbsp;·&nbsp;
+  <a href="docs/interactive-tutorial.html"><strong>Interactive HTML Lab</strong></a> &nbsp;·&nbsp;
   <a href="docs/cli-reference.md"><strong>CLI Reference</strong></a>
 </p>
 
@@ -93,6 +94,9 @@ CGO_ENABLED=0 go build -trimpath -o bin/dfir-replay ./cmd/dfir-replay
 
 # 2. Launch the 5-module interactive terminal tutorial (live labs + checkpoints!)
 ./bin/dfir-replay tutorial
+
+# Or open the zero-dependency visual browser lab directly:
+open docs/interactive-tutorial.html
 ```
 
 Or run the full Day 1 → Day 14 investigation pipeline directly:

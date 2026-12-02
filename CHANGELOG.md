@@ -3,15 +3,20 @@
 All notable changes to `agent-dfir-replay` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-02
 
 ### Added
+- Standalone zero-dependency interactive browser lab (`docs/interactive-tutorial.html`) with SVG pipeline/taint-walk diagrams, live Fisher's Exact ablation playground, and cryptographic tamper simulator.
+- Shared zero-dependency RFC 3986 AWS SigV4 signer (`internal/awsauth/sigv4.go`) and comprehensive regression test suites (`tests/audit_*_test.go`).
 - `.dockerignore` excluding `.git/`, `bin/`, `.forensic/` local keys/DBs, and Python bytecode from Docker build contexts.
 - `SECURITY.md` vulnerability disclosure policy and zero-dependency infrastructure trust boundaries.
 - Co-located white-box unit tests and native Go fuzz tests (`FuzzParseTraceContext`, `FuzzParseTraceExport`, `FuzzAblateSnapshot`, `FuzzParseLLMAndMCP`).
-- Real MinIO S3 SigV4 contract test (`tests/minio_contract_test.go`) running against a live MinIO service container in CI.
+- Live S3 SigV4 contract test (`tests/minio_contract_test.go`) running against `versity/versitygw` in CI.
 - PEP 561 `py.typed` marker and expanded async/malformed-header/backpressure tests for `sdk/python`.
 - `tsconfig.json` and `.mjs` ↔ `.d.ts` export parity checks for `sdk/typescript`.
+
+### Security & Fixes
+- Remediated all 66 verified security, cryptographic custody, proxy/UI (strict CSP + CSRF + Stored XSS elimination), taint-walker, ablation statistics, and CI/release pipeline findings.
 
 ### Changed
 - Modularized `internal/engine/ablate.go` into `ablate.go`, `ablate_runner.go`, and `ablate_stats.go`.
