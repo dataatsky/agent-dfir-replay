@@ -90,6 +90,7 @@ jobs:
       - name: Pack npm tarball and inspect contents
         working-directory: sdk/typescript
         run: |
+          mkdir -p dist
           npm pack --pack-destination dist
           ls -lh dist/
 
