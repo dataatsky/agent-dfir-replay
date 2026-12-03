@@ -3,6 +3,13 @@
 All notable changes to `agent-dfir-replay` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **GitHub Pages Live Interactive Lab** (`.github/workflows/pages.yml`): automatically publishes `docs/interactive-tutorial.html` at `https://dataatsky.github.io/agent-dfir-replay/`.
+- **Automated PyPI & npm SDK Packaging/Publishing** (`.github/workflows/publish-sdks.yml`): tests, builds, validates (`twine check` + `npm pack`), uploads release artifacts, and publishes `agent-dfir` (`sdk/python`) to PyPI and `@agent-dfir/otel` (`sdk/typescript`) to npm with provenance on `v*` release tags when registry tokens are configured.
+- Complete PyPI (`classifiers`, `project.urls`) and npm (`files`, `repository`, `publishConfig`) metadata bumped to `1.1.0`.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

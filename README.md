@@ -11,6 +11,7 @@
 [![Cryptography](https://img.shields.io/badge/Custody-AES--256--GCM_%2B_Ed25519-F59E0B?style=for-the-badge)](internal/crypto/custody.go)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-GenAI_%2B_W3C_MCP-6366F1?style=for-the-badge)](docs/instrumentation-guide.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-D97706?style=for-the-badge)](LICENSE)
+[![Live Interactive Lab](https://img.shields.io/badge/Live_Demo-Interactive_HTML_Lab-22D3EE?style=for-the-badge)](https://dataatsky.github.io/agent-dfir-replay/)
 
 <h3>Prove <em>why</em> an AI agent went rogue—with cryptographic custody and statistical proof.</h3>
 
@@ -25,7 +26,7 @@
   <a href="#-enterprise-ready-out-of-the-box"><strong>Enterprise</strong></a> &nbsp;·&nbsp;
   <a href="#-threat-model--multi-tenant-isolation"><strong>Threat Model &amp; Isolation</strong></a> &nbsp;·&nbsp;
   <a href="docs/tutorial.md"><strong>Hands-On Tutorial</strong></a> &nbsp;·&nbsp;
-  <a href="docs/interactive-tutorial.html"><strong>Interactive HTML Lab</strong></a> &nbsp;·&nbsp;
+  <a href="https://dataatsky.github.io/agent-dfir-replay/"><strong>Live Interactive Lab</strong></a> &nbsp;·&nbsp;
   <a href="docs/cli-reference.md"><strong>CLI Reference</strong></a>
 </p>
 
