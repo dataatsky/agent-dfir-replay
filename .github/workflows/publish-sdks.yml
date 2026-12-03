@@ -3,9 +3,6 @@ name: Publish SDKs (PyPI & npm)
 on:
   push:
     branches: ["main"]
-    paths:
-      - "sdk/**"
-      - ".github/workflows/publish-sdks.yml"
     tags:
       - "v*.*.*"
   pull_request:
@@ -55,12 +52,17 @@ jobs:
           retention-days: 14
 
       - name: Publish to PyPI (on release tag when PYPI_API_TOKEN is configured)
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.PYPI_API_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: sdk/python
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: python3 -m twine upload --non-interactive --skip-existing dist/*
+        run: |
+          if [ -z "${TWINE_PASSWORD}" ]; then
+            echo "PYPI_API_TOKEN secret not configured; skipping PyPI upload (artifacts remain attached to workflow)."
+            exit 0
+          fi
+          python3 -m twine upload --non-interactive --skip-existing dist/*
 
   typescript-sdk:
     name: TypeScript SDK (@agent-dfir/otel) Build & Publish
@@ -99,8 +101,13 @@ jobs:
           retention-days: 14
 
       - name: Publish to npm (on release tag when NPM_TOKEN is configured)
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.NPM_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: sdk/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public --provenance
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN secret not configured; skipping npm publish (tarball remains attached to workflow)."
+            exit 0
+          fi
+          npm publish --access public --provenance
